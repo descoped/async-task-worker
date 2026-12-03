@@ -1,158 +1,224 @@
 name: Release to PyPI
 
+# Started by hand or by `gh workflow run release-pypi.yml --ref master -f version=X.Y.Z`.
+# Validates, tests, builds, publishes to PyPI, then creates the tag and GitHub release.
+# The GitHub release is created last, so a failed run leaves no tag behind.
 on:
-  release:
-    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to release, e.g. 0.5.0 (must equal the version in pyproject.toml)'
+        required: true
+        type: string
+      notes:
+        description: 'Release notes in Markdown (empty: generated from merged pull requests)'
+        required: false
+        type: string
+        default: ''
+      dry_run:
+        description: 'Validate, test and build only: publish nothing'
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
 
 env:
   PYTHON_VERSION: '3.11'
+  PACKAGE: async-task-worker
 
 jobs:
-  validate-release:
+  validate:
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.extract-version.outputs.version }}
-      
+      version: ${{ steps.check.outputs.version }}
+
     steps:
     - name: Checkout code
       uses: actions/checkout@v7
 
-    - name: Validate tag format
+    - name: Validate version, branch, tag and PyPI
+      id: check
+      env:
+        VERSION_INPUT: ${{ inputs.version }}
       run: |
-        if [[ ! "${{ github.ref_name }}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-          echo "❌ Invalid tag format: ${{ github.ref_name }}"
-          echo "Expected format: v[0-9]+.[0-9]+.[0-9]+ (e.g., v1.2.3)"
+        VERSION="${VERSION_INPUT#v}"
+        if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          echo "::error::Invalid version '$VERSION_INPUT': expected X.Y.Z, e.g. 0.5.0"
           exit 1
         fi
-        echo "✅ Tag format is valid: ${{ github.ref_name }}"
-
-    - name: Extract version
-      id: extract-version
-      run: |
-        VERSION="${{ github.ref_name }}"
-        VERSION="${VERSION#v}"  # Remove 'v' prefix
-        echo "version=$VERSION" >> $GITHUB_OUTPUT
-        echo "📦 Extracted version: $VERSION"
-
-    - name: Set up Python
-      uses: actions/setup-python@v7
-      with:
-        python-version: ${{ env.PYTHON_VERSION }}
-
-    - name: Install uv
-      uses: astral-sh/setup-uv@v10.4.2
-
-    - name: Verify version consistency
-      run: |
-        PYPROJECT_VERSION=$(uv run python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
-        TAG_VERSION="${{ steps.extract-version.outputs.version }}"
-        
-        if [[ "$PYPROJECT_VERSION" != "$TAG_VERSION" ]]; then
-          echo "❌ Version mismatch!"
-          echo "   pyproject.toml version: $PYPROJECT_VERSION"
-          echo "   Git tag version: $TAG_VERSION"
-          echo ""
-          echo "Please update pyproject.toml version to match the git tag"
+        if [[ "$GITHUB_REF" != "refs/heads/master" ]]; then
+          echo "::error::Releases run from master only, not $GITHUB_REF"
           exit 1
         fi
-        
-        echo "✅ Version consistency verified: $TAG_VERSION"
+        PYPROJECT_VERSION=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
+        if [[ "$PYPROJECT_VERSION" != "$VERSION" ]]; then
+          echo "::error::pyproject.toml on master is $PYPROJECT_VERSION, not $VERSION: merge the version bump first"
+          exit 1
+        fi
+        if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" > /dev/null; then
+          echo "::error::Tag v$VERSION already exists"
+          exit 1
+        fi
+        STATUS=$(curl -s -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/$PACKAGE/$VERSION/json")
+        if [[ "$STATUS" == "200" ]]; then
+          echo "::error::$PACKAGE $VERSION is already on PyPI"
+          exit 1
+        fi
+        echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+        echo "Releasing $PACKAGE $VERSION from $GITHUB_SHA"
 
-  test-with-coverage:
+  test:
     runs-on: ubuntu-latest
-    needs: validate-release
-    
+    needs: validate
+    strategy:
+      fail-fast: true
+      matrix:
+        python-version: ['3.11', '3.12', '3.13', '3.14', '3.15']
+
     steps:
     - name: Checkout code
       uses: actions/checkout@v7
 
-    - name: Set up Python
-      uses: actions/setup-python@v7
-      with:
-        python-version: ${{ env.PYTHON_VERSION }}
-
     - name: Install uv
       uses: astral-sh/setup-uv@v10.4.2
+      with:
+        python-version: ${{ matrix.python-version }}
 
     - name: Install dependencies
+      run: uv sync --locked --all-groups
+
+    - name: Check lint and formatting
       run: |
-        uv sync --all-groups
+        uv run ruff check .
+        uv run ruff format --check .
 
-    - name: Run tests with coverage
-      run: |
-        echo "🧪 Running test suite with coverage..."
-        uv run pytest -v --tb=short --cov --cov-report=xml --cov-report=term
-        echo "✅ All tests passed"
+    - name: Run tests
+      run: uv run pytest -v --tb=short
 
-    - name: Upload coverage reports to Codecov
-      uses: codecov/codecov-action@v7
-      with:
-        token: ${{ secrets.CODECOV_TOKEN }}
-        slug: descoped/async-task-worker
-
-  build-and-publish:
+  build:
     runs-on: ubuntu-latest
-    needs: [validate-release, test-with-coverage]
-    environment: pypi
-    permissions:
-      id-token: write  # For trusted publishing
-      contents: read
-      attestations: write  # For artifact attestation
-    
+    needs: [validate, test]
+
     steps:
     - name: Checkout code
       uses: actions/checkout@v7
 
-    - name: Set up Python
-      uses: actions/setup-python@v7
-      with:
-        python-version: ${{ env.PYTHON_VERSION }}
-
     - name: Install uv
       uses: astral-sh/setup-uv@v10.4.2
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
 
     - name: Build package
       run: |
-        echo "🔨 Building package for version ${{ needs.validate-release.outputs.version }}"
         uv build
-        echo "📋 Built artifacts:"
         ls -la dist/
-        echo "✅ Package build completed"
+
+    - name: Check package metadata for PyPI
+      run: uvx twine check --strict dist/*
+
+    - name: Upload distributions
+      uses: actions/upload-artifact@v7
+      with:
+        name: dist
+        path: dist/
+        retention-days: 7
+
+  publish:
+    runs-on: ubuntu-latest
+    needs: [validate, build]
+    if: ${{ !inputs.dry_run }}
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+
+    steps:
+    - name: Download distributions
+      uses: actions/download-artifact@v8
+      with:
+        name: dist
+        path: dist/
 
     - name: Generate artifact attestation
       uses: actions/attest-build-provenance@v4
       with:
         subject-path: 'dist/*'
 
-    - name: Upload wheel as artifact
-      uses: actions/upload-artifact@v7
-      with:
-        name: python-package
-        path: dist/*.whl
-        retention-days: 1
+    - name: Install uv
+      uses: astral-sh/setup-uv@v10.4.2
 
     - name: Publish to PyPI
       env:
         PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
-      run: |
-        echo "🚀 Publishing to PyPI..."
-        uv publish --token $PYPI_API_TOKEN
-        echo "✅ Successfully published async-task-worker v${{ needs.validate-release.outputs.version }} to PyPI"
+      # --check-url skips files already on PyPI, so re-running a failed run is safe
+      run: uv publish --token "$PYPI_API_TOKEN" --check-url https://pypi.org/simple/
 
-    - name: Create deployment summary
+  github-release:
+    runs-on: ubuntu-latest
+    needs: [validate, publish]
+    if: ${{ !inputs.dry_run }}
+    permissions:
+      contents: write
+
+    steps:
+    - name: Download distributions
+      uses: actions/download-artifact@v8
+      with:
+        name: dist
+        path: dist/
+
+    - name: Create tag and GitHub release
+      env:
+        GH_TOKEN: ${{ github.token }}
+        VERSION: ${{ needs.validate.outputs.version }}
+        NOTES: ${{ inputs.notes }}
       run: |
-        echo "## 🎉 Release Summary" >> $GITHUB_STEP_SUMMARY
-        echo "" >> $GITHUB_STEP_SUMMARY
-        echo "- **Package**: async-task-worker" >> $GITHUB_STEP_SUMMARY
-        echo "- **Version**: ${{ needs.validate-release.outputs.version }}" >> $GITHUB_STEP_SUMMARY
-        echo "- **Git Tag**: ${{ github.ref_name }}" >> $GITHUB_STEP_SUMMARY
-        echo "- **PyPI URL**: https://pypi.org/project/async-task-worker/${{ needs.validate-release.outputs.version }}/" >> $GITHUB_STEP_SUMMARY
-        echo "" >> $GITHUB_STEP_SUMMARY
-        echo "### Installation" >> $GITHUB_STEP_SUMMARY
-        echo '```bash' >> $GITHUB_STEP_SUMMARY
-        echo "# Install the library" >> $GITHUB_STEP_SUMMARY
-        echo "uv add async-task-worker==${{ needs.validate-release.outputs.version }}" >> $GITHUB_STEP_SUMMARY
-        echo "" >> $GITHUB_STEP_SUMMARY
-        echo "# With the FastAPI router, Redis cache adapter and SSE client" >> $GITHUB_STEP_SUMMARY
-        echo "uv add 'async-task-worker[all]==${{ needs.validate-release.outputs.version }}'" >> $GITHUB_STEP_SUMMARY
-        echo '```' >> $GITHUB_STEP_SUMMARY
+        if [[ -n "$NOTES" ]]; then
+          printf '%s\n' "$NOTES" > notes.md
+          NOTES_ARGS=(--notes-file notes.md)
+        else
+          NOTES_ARGS=(--generate-notes)
+        fi
+        gh release create "v$VERSION" dist/* \
+          --repo "$GITHUB_REPOSITORY" \
+          --target "$GITHUB_SHA" \
+          --title "v$VERSION" \
+          "${NOTES_ARGS[@]}"
+
+  summary:
+    runs-on: ubuntu-latest
+    needs: [validate, build, publish, github-release]
+    if: ${{ always() && needs.build.result == 'success' }}
+
+    steps:
+    - name: Write summary
+      env:
+        VERSION: ${{ needs.validate.outputs.version }}
+        DRY_RUN: ${{ inputs.dry_run }}
+        PUBLISH: ${{ needs.publish.result }}
+        RELEASE: ${{ needs.github-release.result }}
+      run: |
+        {
+          if [[ "$DRY_RUN" == "true" ]]; then
+            echo "## Dry run: $PACKAGE $VERSION"
+            echo ""
+            echo "Validated, tested on Python 3.11 to 3.15 and built. Nothing was published."
+          else
+            echo "## $PACKAGE $VERSION"
+            echo ""
+            echo "- PyPI: $PUBLISH, https://pypi.org/project/$PACKAGE/$VERSION/"
+            echo "- GitHub release: $RELEASE, https://github.com/$GITHUB_REPOSITORY/releases/tag/v$VERSION"
+            echo ""
+            echo '```bash'
+            echo "uv add $PACKAGE==$VERSION"
+            echo "uv add '${PACKAGE}[all]==${VERSION}'"
+            echo '```'
+          fi
+        } >> "$GITHUB_STEP_SUMMARY"
