@@ -336,7 +336,7 @@ async def worker():
     async with AsyncExitStack() as exit_stack:
         # Start the worker and register cleanup
         await worker.start()
-        exit_stack.callback(worker.stop, timeout=2.0)
+        exit_stack.push_async_callback(worker.stop, timeout=2.0)
 
         # Start event monitor and register cleanup
         monitor_task = await configure_task_worker_events(worker)
@@ -353,7 +353,7 @@ async def worker():
                     pass
             await event_manager.stop()
 
-        exit_stack.callback(cleanup_monitor)
+        exit_stack.push_async_callback(cleanup_monitor)
 
         # Provide the worker
         yield worker
@@ -612,7 +612,7 @@ if __name__ == "__main__":
         async with AsyncExitStack() as stack:
             # Start worker and register cleanup
             await async_worker.start()
-            stack.callback(async_worker.stop, timeout=2.0)
+            stack.push_async_callback(async_worker.stop, timeout=2.0)
 
             # Configure event monitor and register cleanup
             monitor_task = await configure_task_worker_events(async_worker)
@@ -628,7 +628,7 @@ if __name__ == "__main__":
                         pass
                 await event_manager.stop()
 
-            stack.callback(cleanup_monitor)
+            stack.push_async_callback(cleanup_monitor)
 
             try:
                 print("Running test_task_with_events...")
