@@ -15,6 +15,21 @@ A robust asynchronous task worker system for Python applications with built-in c
 pip install async-task-worker
 ```
 
+Optional features are installed as extras:
+
+| Extra   | Adds                                            | Installs  |
+|---------|-------------------------------------------------|-----------|
+| `api`   | FastAPI router (`create_task_worker_router`)    | fastapi   |
+| `redis` | Redis cache adapter (`RedisCacheAdapter`)       | redis     |
+| `sse`   | Server-Sent Events client (`async_events.SSEClient`) | httpx |
+| `all`   | All of the above                                |           |
+
+```bash
+pip install "async-task-worker[all]"
+```
+
+Requires Python 3.11 or newer (tested on 3.11 to 3.15).
+
 ## Features
 
 - **Asynchronous Execution**: Built on Python's asyncio for efficient concurrent task processing
@@ -1026,7 +1041,7 @@ The AsyncTaskWorker library includes a FastAPI router that you can integrate int
 ### Install requirement
 
 ```bash
-pip install fastapi
+pip install "async-task-worker[api]"
 ```
 
 ### Quick Start

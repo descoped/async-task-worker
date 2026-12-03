@@ -2,7 +2,7 @@
 Redis cache adapter for the async_cache package.
 
 Provides a caching implementation that uses Redis as the backend.
-Requires the 'redis' package to be installed (available with 'async-cache[redis]').
+Requires the 'redis' package to be installed (available with 'async-task-worker[redis]').
 """
 
 import logging
