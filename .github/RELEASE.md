@@ -33,7 +33,7 @@ Or from the Actions tab: **Release to PyPI** → **Run workflow**, on `master`.
 
 1. **Validate**: the version is `X.Y.Z`, the run is on `master`, `pyproject.toml` matches, the tag `vX.Y.Z` does not
    exist and the version is not on PyPI.
-2. **Test**: ruff and the test suite on Python 3.11, 3.12, 3.13, 3.14 and 3.15.
+2. **Test**: ruff and the test suite on Python 3.11 and 3.15, the oldest and newest supported.
 3. **Build**: `uv build`, then `twine check --strict` on the wheel and the sdist.
 4. **Publish**: attests the build and uploads it to PyPI with the `PYPI_API_TOKEN` organization secret.
 5. **GitHub release**: creates the tag `vX.Y.Z` at the tested commit and the release, with the wheel and sdist
