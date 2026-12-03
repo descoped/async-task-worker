@@ -1,53 +1,93 @@
 sequenceDiagram
-    participant Client as AsyncTaskWorker or Client
-    participant TaskCache
-    participant CacheAdapter
-    participant MemoryCache as MemoryCacheAdapter
+    participant Client as AsyncTaskWorker / TaskExecutor
+    participant Adapter as AsyncCacheAdapter
+    participant Cache as AsyncCache
+    participant Backend as CacheAdapter backend (MemoryCacheAdapter or RedisCacheAdapter)
 
-    Note over Client, TaskCache: Cache initialization
-    Client->>TaskCache: init(adapter, default_ttl, enabled)
-    TaskCache->>MemoryCache: init(max_size) (if no custom adapter)
-
-    Note over Client, MemoryCache: Getting cached result
-    Client->>TaskCache: get(func_name, args, kwargs)
-    TaskCache->>TaskCache: generate_key(func_name, args, kwargs)
-    TaskCache->>CacheAdapter: get(key)
-
-    alt Memory cache adapter used
-        CacheAdapter->>MemoryCache: get(key)
-        MemoryCache->>MemoryCache: Update access time
-        MemoryCache->>MemoryCache: Check if expired
-        MemoryCache-->>CacheAdapter: hit, value
+    Note over Client, Backend: Cache initialization
+    Client->>Adapter: AsyncCacheAdapter(default_ttl, enabled, max_serialized_size, validate_keys, cleanup_interval, max_size, adapter)
+    alt adapter given
+        Adapter->>Adapter: Use the given backend, e.g. RedisCacheAdapter
+    else no adapter
+        Adapter->>Backend: MemoryCacheAdapter(max_size)
     end
+    Adapter->>Cache: AsyncCache(backend, default_ttl, enabled, max_serialized_size, validate_keys, cleanup_interval)
 
-    CacheAdapter-->>TaskCache: hit, value
-    TaskCache-->>Client: hit, value
+    Note over Client, Backend: Key and entry ID (AsyncTaskWorker.add_task)
+    Client->>Adapter: generate_entry_id(fn_name, task_id)
+    Adapter-->>Client: entry_id = "fn_name:task_id"
+    Client->>Client: key fn = cache_key_fn or default_task_cache_key_fn (fn_name:args:kwargs)
 
-    Note over Client, MemoryCache: Storing result in cache
-    Client->>TaskCache: set(func_name, args, kwargs, result, ttl)
-    TaskCache->>TaskCache: generate_key(func_name, args, kwargs)
-    TaskCache->>CacheAdapter: set(key, result, effective_ttl)
+    Note over Client, Backend: Getting cached result (before the task runs)
+    Client->>Adapter: await get(func_name, args, kwargs, cache_key_fn, task_id=entry_id, metadata)
+    Adapter->>Cache: await get(fn_name, args, kwargs, cache_key_fn, entry_id, metadata)
+    alt cache disabled
+        Cache-->>Adapter: (False, None)
+    else cache enabled
+        Cache->>Cache: context = {fn_name, args, kwargs, entry_id, metadata}
+        Cache->>Cache: key = cache_key_fn(context) (default_key_fn if the key function fails)
+        Cache->>Cache: entry_key_map[entry_id] = key
+        Cache->>Backend: await get(key)
+        Backend->>Backend: Update access time, drop the entry if expired
+        Backend-->>Cache: (hit, value)
+    end
+    Cache-->>Adapter: (hit, value)
+    Adapter-->>Client: (hit, value)
 
-    alt Memory cache adapter used
-        CacheAdapter->>MemoryCache: set(key, value, ttl)
-        MemoryCache->>MemoryCache: Check if at max capacity
-
-        alt At max capacity
-            MemoryCache->>MemoryCache: _evict_one() (LRU)
+    Note over Client, Backend: Storing result in cache (after the task succeeds)
+    Client->>Adapter: await set(func_name, args, kwargs, result, ttl, cache_key_fn, task_id=entry_id, metadata)
+    Adapter->>Cache: await set(fn_name, args, kwargs, result, ttl, cache_key_fn, entry_id, metadata)
+    Cache->>Cache: Serialize result with msgpack
+    alt not serializable or larger than max_serialized_size
+        Cache-->>Adapter: False (not cached)
+    else ok
+        Cache->>Cache: key = cache_key_fn(context)
+        Cache->>Cache: entry_key_map[entry_id] = key
+        Cache->>Backend: await set(key, result, ttl or default_ttl)
+        opt MemoryCacheAdapter at max_size
+            Backend->>Backend: _evict_one() (LRU)
         end
-
-        MemoryCache->>MemoryCache: Store value with expiry time
+        Cache-->>Adapter: True
     end
+    Adapter-->>Client: cached (boolean)
 
-    Note over Client, MemoryCache: Invalidating cache
-    Client->>TaskCache: invalidate(func_name, args, kwargs)
-    TaskCache->>TaskCache: generate_key(func_name, args, kwargs)
-    TaskCache->>CacheAdapter: delete(key)
-    CacheAdapter-->>TaskCache: deleted (boolean)
-    TaskCache-->>Client: deleted (boolean)
+    Note over Client, Backend: Reading and invalidating by entry ID
+    Client->>Adapter: await get_by_task_id(entry_id)
+    Adapter->>Cache: await get_cache_key_for_id(entry_id)
+    Cache-->>Adapter: key or None
+    Adapter->>Backend: await get(key)
+    Backend-->>Adapter: (hit, value)
+    Adapter-->>Client: (hit, value)
 
-    Note over Client, MemoryCache: Clearing cache
-    Client->>TaskCache: clear()
-    TaskCache->>CacheAdapter: clear()
-    CacheAdapter-->>TaskCache: done
-    TaskCache-->>Client: done
+    Client->>Adapter: await invalidate_by_task_id(entry_id)
+    Adapter->>Cache: await invalidate_by_id(entry_id)
+    Cache->>Backend: await delete(entry_key_map[entry_id])
+    Cache->>Cache: Remove entry_id from entry_key_map
+    Cache-->>Adapter: deleted (boolean)
+    Adapter-->>Client: deleted (boolean)
+
+    Note over Client, Backend: Invalidating by function and arguments (AsyncTaskWorker.invalidate_cache)
+    Client->>Adapter: await invalidate(func_name, args, kwargs, cache_key_fn, metadata=metadata)
+    Adapter->>Cache: await invalidate(fn_name, args, kwargs, cache_key_fn, entry_id, metadata)
+    Cache->>Cache: key = cache_key_fn(context)
+    Cache->>Backend: await delete(key)
+    Backend-->>Cache: deleted (boolean)
+    Cache-->>Adapter: deleted (boolean)
+    Adapter-->>Client: deleted (boolean)
+
+    Note over Client, Backend: Clearing cache
+    Client->>Adapter: await clear()
+    Adapter->>Cache: await clear()
+    Cache->>Backend: await clear()
+    Cache->>Cache: Clear entry_key_map
+
+    Note over Client, Backend: Cleanup of stale entry ID mappings
+    Client->>Adapter: await start_cleanup_task() (AsyncTaskWorker.start, if cleanup_interval > 0)
+    Adapter->>Cache: await start_cleanup_task()
+    loop Every cleanup_interval seconds
+        Cache->>Backend: await get(key) for each entry_key_map entry
+        Backend-->>Cache: (hit, value)
+        Cache->>Cache: Remove mappings whose key is gone
+    end
+    Client->>Adapter: await stop_cleanup_task() (AsyncTaskWorker.stop)
+    Adapter->>Cache: await stop_cleanup_task()

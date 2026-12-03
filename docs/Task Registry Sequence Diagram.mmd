@@ -1,22 +1,34 @@
 sequenceDiagram
     participant Client
     participant TaskDecorator as @task Decorator
-    participant Registry as Task Registry
+    participant Registry as Task Registry (module functions)
+    participant Router as Task Worker Router (async_task_worker.api)
     participant Worker as AsyncTaskWorker
 
     Client->>TaskDecorator: Apply @task("task_type") to function
     TaskDecorator->>Registry: register_task("task_type", func)
-    Registry-->>TaskDecorator: Store in _TASK_REGISTRY
-    TaskDecorator-->>Client: Return decorated function
+    Registry->>Registry: Store in _TASK_REGISTRY
+    TaskDecorator-->>Client: Return wrapped function
 
-    Note over Client, Worker: Later, when submitting a task
-    Client->>Worker: add_task(...)
-    Worker->>Registry: get_task_function("task_type")
-    Registry-->>Worker: Return registered function
+    Note over Client, Worker: Later, when submitting a task directly
+    Client->>Registry: await get_task_function("task_type")
+    Registry-->>Client: Return registered function (or None)
+    Client->>Worker: await add_task(task_func, *args, **kwargs)
+    Note over Worker: add_task takes the function itself and does not consult the registry
     Worker-->>Client: Return task_id
 
-    Note over Client, Worker: Alternatively, via API
-    Client->>Worker: submit task via API (TaskSubmitRequest)
-    Worker->>Registry: get_task_function(request.task_type)
-    Registry-->>Worker: Return registered function
-    Worker-->>Client: Return TaskResponse
+    Note over Client, Worker: Alternatively, via the API router
+    Client->>Router: POST /tasks (TaskSubmitRequest)
+    Router->>Registry: await get_task_function(request.task_type)
+    Registry-->>Router: Return registered function (or None: 400 Unknown task type)
+    Router->>Worker: await add_task(task_func, **request.params, ...)
+    Worker-->>Router: Return task_id
+    Router->>Worker: await get_task_info(task_id)
+    Worker-->>Router: Return TaskInfo
+    Router-->>Client: Return TaskResponse (201)
+
+    Note over Client, Worker: Listing task types
+    Client->>Router: GET /types
+    Router->>Registry: await get_all_task_types()
+    Registry-->>Router: Return list of task types
+    Router-->>Client: Return TaskTypesResponse

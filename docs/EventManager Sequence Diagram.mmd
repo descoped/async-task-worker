@@ -2,7 +2,7 @@ sequenceDiagram
     participant Client as Client
     participant EM as EventManager
     participant Subscriber as Subscriber
-    participant WorkerTasks as WorkerTasks
+    participant Publisher as User code (e.g. a task function)
     participant Filter as GroupFilter
 
     %% Initialization and lifecycle
@@ -19,17 +19,17 @@ sequenceDiagram
     deactivate EM
     Note over Client, EM: Client gets subscriber_id and asyncio.Queue
 
-    %% Event publishing workflow
-    WorkerTasks->>EM: publish_event(event_id, group_id, event_data)
+    %% Event publishing workflow (AsyncTaskWorker publishes no events itself)
+    Publisher->>EM: publish_event(event_id, group_id, event_data)
     activate EM
-    EM->>EM: Check if event already processed
+    EM->>EM: Skip if event_id was already published
     EM->>EM: Store event in recent_results with timestamp
-    Note over EM: Find subscribers for group_id
+    Note over EM: Find subscribers of group_id (subscribers without a group get no events)
 
     loop For each subscriber
         EM->>Subscriber: Put event on subscriber queue
     end
-    EM-->>WorkerTasks: notify_count
+    EM-->>Publisher: notify_count
     deactivate EM
 
     %% Subscriber receiving events
