@@ -10,6 +10,7 @@ import logging
 import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Self, TypeVar
 
+from async_task_worker.exceptions import TaskCancellationError
 from async_task_worker.executor import TaskExecutor
 from async_task_worker.queue import TaskQueue
 from async_task_worker.status import TaskInfo
@@ -284,7 +285,7 @@ class WorkerPool:
             result = await execution_task
             # Note: completion callback is now handled inside the executor for both cached and non-cached results
 
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, TaskCancellationError) as cancelled:
             logger.info(f"Task {task_id} execution cancelled")
 
             # Notify task cancelled
@@ -293,7 +294,10 @@ class WorkerPool:
                     await self.on_task_cancelled(task_id, task_info, "Task cancelled during execution")
                 except Exception as e:
                     logger.error(f"Error in task cancelled callback for {task_id}: {str(e)}")
-            raise
+            # The executor turns the task's cancellation into TaskCancellationError; only a cancellation
+            # of this worker itself propagates
+            if isinstance(cancelled, asyncio.CancelledError):
+                raise
 
         except Exception as e:
             logger.error(f"Error in task {task_id}: {str(e)}", exc_info=True)
