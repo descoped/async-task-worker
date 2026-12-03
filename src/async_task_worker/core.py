@@ -12,6 +12,7 @@ import weakref
 from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Self, Tuple, TypeVar
 
+from async_cache.key_utils import compose_key_functions, extract_key_component
 from async_task_worker.adapters.cache_adapter import AsyncCacheAdapter
 from async_task_worker.exceptions import TaskError
 from async_task_worker.executor import CacheManager, TaskExecutor
@@ -23,6 +24,14 @@ from async_task_worker.status import TaskInfo, TaskStatus
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")  # Used for generic task function return type
+
+CacheKeyFn = Callable[[Dict[str, Any]], str]
+
+# Default cache key: function name, positional and keyword arguments. The task ID is left out, so tasks
+# calling the same function with the same arguments share one cache entry.
+default_task_cache_key_fn: CacheKeyFn = compose_key_functions(
+    extract_key_component("fn_name"), extract_key_component("args"), extract_key_component("kwargs")
+)
 
 
 class AsyncTaskWorker:
@@ -107,6 +116,7 @@ class AsyncTaskWorker:
             on_task_complete=self._on_task_completed,
             on_task_failed=self._on_task_failed,
             on_task_cancelled=self._on_task_cancelled,
+            on_task_progress=self._on_task_progress,
         )
 
         # Configuration
@@ -222,6 +232,7 @@ class AsyncTaskWorker:
         timeout: Optional[int] = None,
         use_cache: bool = True,
         cache_ttl: Optional[int] = None,
+        cache_key_fn: Optional[CacheKeyFn] = None,
         **kwargs: Any,
     ) -> str:
         """
@@ -236,6 +247,9 @@ class AsyncTaskWorker:
             timeout: Optional per-task timeout override
             use_cache: Whether to use cache for this task
             cache_ttl: Optional cache TTL override
+            cache_key_fn: Optional cache key function for this task. It receives a context dict with
+                fn_name, args, kwargs, entry_id and metadata and returns the key. Default: function name and
+                arguments (default_task_cache_key_fn).
             **kwargs: Keyword arguments to pass to the function
 
         Returns:
@@ -283,17 +297,10 @@ class AsyncTaskWorker:
 
                 logger.debug(f"Generated composite cache entry ID: {entry_id} for task {task_id}")
 
-            # For the actual cache key, use a function that only considers function name and arguments
-            # This ensures tasks with same function and args share cache entries regardless of task_id
-            from async_cache.key_utils import compose_key_functions, extract_key_component
-
-            # Create a cache key function that only uses function name and arguments
-            normal_cache_key_fn = compose_key_functions(
-                extract_key_component("func_name"), extract_key_component("args"), extract_key_component("kwargs")
-            )
-
-            # Store the normal cache key function for the executor to use
-            kwargs["_normal_cache_key_fn"] = normal_cache_key_fn
+            # The cache key leaves out the task ID by default, so equal calls share an entry
+            kwargs["_normal_cache_key_fn"] = cache_key_fn or default_task_cache_key_fn
+            if metadata:
+                kwargs["_cache_metadata"] = metadata
 
         # Add to queue with priority - outside the lock
         await self.queue.put(priority, task_id, task_func, args, kwargs, effective_timeout)
@@ -362,13 +369,22 @@ class AsyncTaskWorker:
         return results
 
     # noinspection PyProtectedMember
-    async def invalidate_cache(self, task_func: Callable, *args: Any, **kwargs: Any) -> bool:
+    async def invalidate_cache(
+        self,
+        task_func: Callable,
+        *args: Any,
+        cache_key_fn: Optional[CacheKeyFn] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        **kwargs: Any,
+    ) -> bool:
         """
         Invalidate cache for a specific task function and arguments.
 
         Args:
             task_func: The task function
             *args: Function arguments
+            cache_key_fn: The cache key function the task was added with (default: default_task_cache_key_fn)
+            metadata: The metadata the task was added with, if its cache key function uses it
             **kwargs: Function keyword arguments
 
         Returns:
@@ -389,32 +405,10 @@ class AsyncTaskWorker:
             if result:
                 return True
 
-        # Try regular invalidation using the same cache key function as caching
-        from async_cache.key_utils import compose_key_functions, extract_key_component
-
-        # Create the same cache key function that's used for caching
-        normal_cache_key_fn = compose_key_functions(
-            extract_key_component("func_name"), extract_key_component("args"), extract_key_component("kwargs")
+        # Use the same cache key function as caching did
+        return await self.cache.invalidate(
+            func_name, args, kwargs, cache_key_fn=cache_key_fn or default_task_cache_key_fn, metadata=metadata
         )
-
-        result = await self.cache.invalidate(func_name, args, kwargs, cache_key_fn=normal_cache_key_fn)
-        if result:
-            return True
-
-        # As a fallback for tests, try to look up all related tasks in the registry
-        # and invalidate those
-        if hasattr(self.cache, "_cache") and hasattr(self.cache._cache, "entry_key_map"):
-            # Look for any entries that start with this function name
-            any_invalidated = False
-            for existing_id, cache_key in list(self.cache._cache.entry_key_map.items()):
-                # Check if this is for our function
-                if cache_key.startswith(func_name + ":"):
-                    invalidated = await self.cache.invalidate_by_task_id(existing_id)
-                    any_invalidated = any_invalidated or invalidated
-
-            return any_invalidated
-
-        return False
 
     async def clear_cache(self) -> None:
         """Clear all cached task results."""
@@ -667,6 +661,12 @@ class AsyncTaskWorker:
         logger.debug("Task cleanup loop stopped")
 
     # Callback methods for WorkerPool
+    def _on_task_progress(self, task_id: str, progress: float) -> None:
+        """Callback when a running task reports progress (0.0 to 1.0)."""
+        task_info = self.tasks.get(task_id)
+        if task_info is not None:
+            task_info.update_progress(progress)
+
     async def _on_task_started(self, task_id: str, task_info: Optional[TaskInfo], _: Any) -> None:
         """
         Callback when a task is started.

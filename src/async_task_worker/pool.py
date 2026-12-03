@@ -21,6 +21,7 @@ T = TypeVar("T")  # Used for generic task function return type
 
 # Define a type for task status update callback
 TaskStatusCallback = Callable[[str, Optional[TaskInfo], Any], Awaitable[None]]
+TaskProgressCallback = Callable[[str, float], None]
 
 
 class WorkerPool:
@@ -42,6 +43,7 @@ class WorkerPool:
         on_task_failed: Optional[TaskStatusCallback] = None,
         on_task_cancelled: Optional[TaskStatusCallback] = None,
         log_idle_workers: bool = False,
+        on_task_progress: Optional[TaskProgressCallback] = None,
     ):
         """
         Initialize the worker pool.
@@ -56,6 +58,7 @@ class WorkerPool:
             on_task_failed: Callback when a task fails
             on_task_cancelled: Callback when a task is cancelled
             log_idle_workers: Whether to log periodic idle worker messages (default: False)
+            on_task_progress: Callback (task_id, progress) when a running task reports progress
         """
         self.task_queue = task_queue
         self.task_executor = task_executor
@@ -67,6 +70,7 @@ class WorkerPool:
         self.on_task_complete = on_task_complete
         self.on_task_failed = on_task_failed
         self.on_task_cancelled = on_task_cancelled
+        self.on_task_progress = on_task_progress
         self.log_idle_workers = log_idle_workers
 
         self.workers: List[asyncio.Task] = []
@@ -255,10 +259,17 @@ class WorkerPool:
                 except Exception as ex:
                     logger.error(f"Error in task complete callback for {completed_task_id}: {str(ex)}")
 
+        on_progress = None
+        if self.on_task_progress:
+            on_task_progress = self.on_task_progress
+
+            def on_progress(progress: float) -> None:
+                on_task_progress(task_id, progress)
+
         # Execute the task
         execution_task = asyncio.create_task(
             self.task_executor.execute_task(
-                task_id, None, task_func, task_args, task_kwargs, timeout, completion_callback
+                task_id, None, task_func, task_args, task_kwargs, timeout, completion_callback, on_progress
             )
         )
         execution_task.set_name(f"exec_{task_id}")

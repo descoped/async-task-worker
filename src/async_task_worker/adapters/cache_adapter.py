@@ -7,7 +7,7 @@ Provides a clean integration between AsyncTaskWorker and AsyncCache.
 import logging
 from typing import Any, Callable, Dict, Optional, Tuple
 
-from async_cache import AsyncCache
+from async_cache import AsyncCache, CacheAdapter
 from async_cache.adapters import MemoryCacheAdapter
 from async_task_worker.executor import CacheManager
 
@@ -55,6 +55,7 @@ class AsyncCacheAdapter(CacheManager):
         validate_keys: bool = False,
         cleanup_interval: int = 900,
         max_size: Optional[int] = 1000,
+        adapter: Optional[CacheAdapter] = None,
     ):
         """
         Initialize the cache adapter.
@@ -66,9 +67,9 @@ class AsyncCacheAdapter(CacheManager):
             validate_keys: Whether to validate generated cache keys
             cleanup_interval: Interval in seconds for automatic cleanup of stale mappings
             max_size: Maximum number of items to store in memory cache (None for unlimited)
+            adapter: Storage backend, e.g. RedisCacheAdapter (default: MemoryCacheAdapter with max_size)
         """
-        # Create memory adapter
-        self._adapter = MemoryCacheAdapter(max_size=max_size)
+        self._adapter = adapter if adapter is not None else MemoryCacheAdapter(max_size=max_size)
 
         # Create a default key function that combines function name and task_id
         from async_cache.key_utils import compose_key_functions, extract_key_component

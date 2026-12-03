@@ -81,6 +81,7 @@ class TaskExecutor:
         kwargs: Dict[str, Any],
         timeout: Optional[float] = None,
         on_complete: Optional[Callable[[str, Any, bool], Awaitable[None]]] = None,
+        on_progress: Optional[Callable[[float], None]] = None,
     ) -> T:
         """
         Execute a task with timeout and error handling.
@@ -93,6 +94,7 @@ class TaskExecutor:
             kwargs: Keyword arguments
             timeout: Optional timeout in seconds
             on_complete: Optional callback for task completion (task_id, result, from_cache)
+            on_progress: Optional callback for progress reported by the task (0.0 to 1.0)
 
         Returns:
             Task execution result
@@ -114,6 +116,7 @@ class TaskExecutor:
         use_cache: bool = kwargs.pop("use_cache", True)
         cache_ttl: Optional[int] = kwargs.pop("cache_ttl", None)
         normal_cache_key_fn = kwargs.pop("_normal_cache_key_fn", None)
+        cache_metadata: Optional[Dict[str, Any]] = kwargs.pop("_cache_metadata", None)
 
         # Remove special cache control parameters that should not be passed to task function
         cache_entry_id = kwargs.pop("_cache_entry_id", task_id)
@@ -126,7 +129,12 @@ class TaskExecutor:
                 cache_kwargs = {k: v for k, v in kwargs.items() if k != "progress_callback"}
 
                 cache_hit, cached_result = await self.cache_manager.get(
-                    func_name, args, cache_kwargs, cache_key_fn=normal_cache_key_fn, task_id=cache_entry_id
+                    func_name,
+                    args,
+                    cache_kwargs,
+                    cache_key_fn=normal_cache_key_fn,
+                    task_id=cache_entry_id,
+                    metadata=cache_metadata,
                 )
 
                 if cache_hit:
@@ -169,6 +177,8 @@ class TaskExecutor:
             # If task_info is provided, update it directly
             if task_info is not None:
                 task_info.update_progress(progress)
+            if on_progress is not None:
+                on_progress(progress)
 
         # Add progress callback to kwargs if the function accepts it
         task_kwargs_copy = kwargs.copy()
@@ -212,6 +222,7 @@ class TaskExecutor:
                         ttl=cache_ttl,
                         cache_key_fn=normal_cache_key_fn,
                         task_id=cache_entry_id,
+                        metadata=cache_metadata,
                     )
                 except Exception as e:
                     error_msg = f"Error caching result for task {task_id}: {str(e)}"
