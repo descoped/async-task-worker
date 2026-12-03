@@ -356,15 +356,12 @@ class AsyncTaskWorker:
                 if cutoff is not None and task_info.created_at >= cutoff:
                     continue
 
-                # Add to results
                 results.append(task_info)
 
-                # Check limit
-                if limit is not None and len(results) >= limit:
-                    break
-
-        # Sort by creation time (newest first)
+        # Newest first, then apply the limit, so a limit keeps the newest tasks
         results.sort(key=lambda t: t.created_at, reverse=True)
+        if limit is not None:
+            results = results[:limit]
 
         return results
 
@@ -714,7 +711,8 @@ class AsyncTaskWorker:
             error: Error message
         """
         async with self.tasks_lock:
-            if task_id in self.tasks:
+            # A task already cancelled (or otherwise finished) keeps its final status
+            if task_id in self.tasks and not self.tasks[task_id].is_terminal_state():
                 await self.tasks[task_id].mark_failed(error)
                 # Set exception on any futures waiting on this task
                 await self.future_manager.set_exception(task_id, TaskError(error, task_id=task_id))
@@ -731,7 +729,8 @@ class AsyncTaskWorker:
             reason: Reason for cancellation
         """
         async with self.tasks_lock:
-            if task_id in self.tasks:
+            # cancel_task usually marks the task first; keep its status and reason
+            if task_id in self.tasks and not self.tasks[task_id].is_terminal_state():
                 await self.tasks[task_id].mark_cancelled(reason)
                 # Set exception on any futures waiting on this task
                 await self.future_manager.set_exception(task_id, TaskError("Task cancelled", task_id=task_id))
