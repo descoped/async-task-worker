@@ -1,48 +1,82 @@
 sequenceDiagram
     participant Client
     participant AsyncTaskWorker
-    participant Queue as Priority Queue
-    participant Worker as Worker Task
-    participant TaskCache
-    participant Registry as Task Registry
+    participant Queue as TaskQueue
+    participant Pool as WorkerPool
+    participant Executor as TaskExecutor
+    participant Cache as AsyncCacheAdapter
+    participant Task as Task function
 
-    Client->>AsyncTaskWorker: start()
-    AsyncTaskWorker->>Worker: Create worker tasks (x max_workers)
-    Worker->>Queue: await queue.get()
+    Client->>AsyncTaskWorker: await start()
+    AsyncTaskWorker->>Pool: await start()
+    Pool->>Pool: Create worker tasks (x max_workers)
+    AsyncTaskWorker->>AsyncTaskWorker: Start _cleanup_loop (if task_retention_days is set)
+    AsyncTaskWorker->>Cache: await start_cleanup_task() (if cleanup_interval > 0)
+    Pool->>Queue: await get() (each worker, every worker_poll_interval)
 
-    Client->>AsyncTaskWorker: add_task(task_func, *args, **kwargs)
-    AsyncTaskWorker->>AsyncTaskWorker: Create TaskInfo
-    AsyncTaskWorker->>Queue: queue.put((priority, task_id, func, args, kwargs, timeout))
+    Client->>AsyncTaskWorker: await add_task(task_func, *args, priority, metadata, use_cache, cache_key_fn, **kwargs)
+    AsyncTaskWorker->>AsyncTaskWorker: Create TaskInfo (PENDING)
+    AsyncTaskWorker->>AsyncTaskWorker: If cache enabled: entry_id = generate_entry_id(fn_name, task_id), key fn = cache_key_fn or default_task_cache_key_fn
+    AsyncTaskWorker->>Queue: await put(priority, task_id, func, args, kwargs, timeout)
     AsyncTaskWorker-->>Client: Return task_id
 
-    Note over Worker: Worker picks up task
-    Queue-->>Worker: priority, task_id, func, args, kwargs, timeout
-    Worker->>Worker: Update task status to RUNNING
+    Note over Pool: A worker picks up the task
+    Queue-->>Pool: priority, task_id, func, args, kwargs, timeout
+    Pool->>AsyncTaskWorker: await on_task_start(task_id) (TaskInfo -> RUNNING)
+    Pool->>Executor: execute_task(task_id, func, args, kwargs, timeout, completion_callback, on_progress)
 
-    Note over Worker, TaskCache: Check for cached result
-    Worker->>TaskCache: cache.get(func_name, args, cache_kwargs)
-
-    alt Cache hit
-        TaskCache-->>Worker: cache_hit = True, cached_result
-        Worker->>AsyncTaskWorker: Update TaskInfo with result
-        Worker-->>Queue: queue.task_done()
-    else Cache miss
-        TaskCache-->>Worker: cache_hit = False, None
-        Worker->>Worker: Execute task with timeout
-
-        alt Task succeeded
-            Worker->>AsyncTaskWorker: Update TaskInfo with result (COMPLETED)
-            Worker->>TaskCache: cache.set(func_name, args, cache_kwargs, result)
-        else Task failed/canceled/timeout
-            Worker->>AsyncTaskWorker: Update TaskInfo with error
-        end
-
-        Worker-->>Queue: queue.task_done()
+    opt use_cache and cache.enabled
+        Executor->>Cache: await get(func_name, args, kwargs, cache_key_fn, task_id=entry_id, metadata)
+        Cache-->>Executor: (hit, value)
     end
 
-    Client->>AsyncTaskWorker: get_task_info(task_id)
+    alt Cache hit
+        Executor->>Pool: await completion_callback(task_id, cached_result, from_cache=True)
+        Pool->>AsyncTaskWorker: await on_task_complete(task_id, result, from_cache=True)
+        AsyncTaskWorker->>AsyncTaskWorker: TaskInfo -> COMPLETED, resolve futures
+    else Cache miss or cache not used
+        Executor->>Task: await task_func(*args, progress_callback=..., **kwargs) (with timeout)
+
+        loop While the task runs
+            Task->>Executor: progress_callback(progress)
+            Executor->>Pool: on_progress(progress)
+            Pool->>AsyncTaskWorker: on_task_progress(task_id, progress)
+            AsyncTaskWorker->>AsyncTaskWorker: TaskInfo.update_progress(progress) (throttled)
+        end
+
+        alt Task succeeded
+            Task-->>Executor: result
+            opt use_cache and cache.enabled
+                Executor->>Cache: await set(func_name, args, kwargs, result, ttl, cache_key_fn, task_id=entry_id, metadata)
+            end
+            Executor->>Pool: await completion_callback(task_id, result, from_cache=False)
+            Pool->>AsyncTaskWorker: await on_task_complete(task_id, result, from_cache=False)
+            AsyncTaskWorker->>AsyncTaskWorker: TaskInfo -> COMPLETED, resolve futures
+        else Task failed or timed out
+            Executor-->>Pool: raise TaskExecutionError / TaskTimeoutError
+            Pool->>AsyncTaskWorker: await on_task_failed(task_id, error)
+            AsyncTaskWorker->>AsyncTaskWorker: TaskInfo -> FAILED, fail futures with TaskError
+        else Client called cancel_task(task_id) while running
+            AsyncTaskWorker->>Pool: await cancel_running_task(task_id)
+            Pool->>Executor: Cancel the execution task
+            AsyncTaskWorker->>AsyncTaskWorker: TaskInfo -> CANCELLED, fail futures with TaskError("Task cancelled")
+            Executor-->>Pool: raise TaskCancellationError
+            Pool->>AsyncTaskWorker: await on_task_cancelled(task_id, reason)
+            Note over AsyncTaskWorker: Already CANCELLED: status and reason are kept
+        end
+    end
+
+    Pool->>Queue: task_done()
+
+    Client->>AsyncTaskWorker: await get_task_info(task_id)
     AsyncTaskWorker-->>Client: Return TaskInfo
 
-    Client->>AsyncTaskWorker: stop()
-    AsyncTaskWorker->>Worker: Cancel all workers
+    Client->>AsyncTaskWorker: await stop()
+    AsyncTaskWorker->>AsyncTaskWorker: Cancel _cleanup_loop
+    AsyncTaskWorker->>Cache: await stop_cleanup_task()
+    AsyncTaskWorker->>AsyncTaskWorker: Cancel pending futures
+    AsyncTaskWorker->>Pool: await stop(timeout)
+    Pool->>Pool: Cancel running tasks
+    Pool->>AsyncTaskWorker: await on_task_cancelled(task_id, "Worker pool shutting down") (each running task)
+    Pool->>Pool: Cancel workers
     AsyncTaskWorker-->>Client: Worker stopped

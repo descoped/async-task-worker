@@ -1,7 +1,7 @@
 [project]
 name = "async-task-worker"
 version = "0.5.0"
-description = "Async Test Worker"
+description = "Asyncio task worker with priority queueing, progress tracking, result caching, events and a FastAPI router"
 authors = [
     { name = "Ove Ranheim", email = "oranheim@gmail.com" }
 ]

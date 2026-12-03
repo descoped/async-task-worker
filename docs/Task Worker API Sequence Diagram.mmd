@@ -6,47 +6,49 @@ sequenceDiagram
     participant Registry as Task Registry
 
     Note over Client, Registry: API Initialization
-    FastAPI->>TaskRouter: create_task_worker_router(worker)
+    FastAPI->>TaskRouter: create_task_worker_router(worker, prefix, tags)
     FastAPI->>FastAPI: app.include_router(task_router)
 
     Note over Client, Registry: Submit task via API
     Client->>TaskRouter: POST /tasks (TaskSubmitRequest)
-    TaskRouter->>Registry: get_task_function(request.task_type)
-    Registry-->>TaskRouter: Return task function
-    TaskRouter->>Worker: add_task(task_func, **request.params, ...)
+    TaskRouter->>Registry: await get_task_function(request.task_type)
+    Registry-->>TaskRouter: Return task function (None: 400)
+    TaskRouter->>Worker: await add_task(task_func, **request.params, priority, task_id, metadata, timeout, use_cache, cache_ttl)
     Worker-->>TaskRouter: Return task_id
-    TaskRouter->>Worker: get_task_info(task_id)
+    TaskRouter->>Worker: await get_task_info(task_id)
     Worker-->>TaskRouter: Return TaskInfo
-    TaskRouter-->>Client: Return TaskResponse
+    TaskRouter-->>Client: 201, TaskResponse
 
     Note over Client, Registry: Get task status
     Client->>TaskRouter: GET /tasks/{task_id}
-    TaskRouter->>Worker: get_task_info(task_id)
-    Worker-->>TaskRouter: Return TaskInfo
-    TaskRouter-->>Client: Return TaskResponse
+    TaskRouter->>Worker: await get_task_info(task_id)
+    Worker-->>TaskRouter: Return TaskInfo (None: 404)
+    TaskRouter-->>Client: 200, TaskResponse
 
     Note over Client, Registry: Cancel task
     Client->>TaskRouter: DELETE /tasks/{task_id}
-    TaskRouter->>Worker: get_task_info(task_id)
-    Worker-->>TaskRouter: Return TaskInfo
-    TaskRouter->>Worker: cancel_task(task_id)
-    Worker-->>TaskRouter: cancelled (boolean)
-    TaskRouter-->>Client: No content (204) or error
+    TaskRouter->>Worker: await get_task_info(task_id)
+    Worker-->>TaskRouter: Return TaskInfo (None: 404)
+    opt Task not finished
+        TaskRouter->>Worker: await cancel_task(task_id)
+        Worker-->>TaskRouter: cancelled (boolean, False: 409)
+    end
+    TaskRouter-->>Client: 204, no content
 
     Note over Client, Registry: List tasks
-    Client->>TaskRouter: GET /tasks?status=&limit=&older_than_minutes=
-    TaskRouter->>Worker: get_all_tasks(status, limit, older_than)
+    Client->>TaskRouter: GET /tasks?task_status=&limit=&older_than_minutes=
+    TaskRouter->>Worker: await get_all_tasks(status=task_status, limit, older_than)
     Worker-->>TaskRouter: Return list of TaskInfo
-    TaskRouter-->>Client: Return TaskListResponse
+    TaskRouter-->>Client: 200, TaskListResponse (tasks, count)
 
     Note over Client, Registry: Get task types
     Client->>TaskRouter: GET /types
-    TaskRouter->>Registry: get_all_task_types()
+    TaskRouter->>Registry: await get_all_task_types()
     Registry-->>TaskRouter: Return list of task types
-    TaskRouter-->>Client: Return TaskTypesResponse
+    TaskRouter-->>Client: 200, TaskTypesResponse (task_types)
 
     Note over Client, Registry: Health check
     Client->>TaskRouter: GET /health
-    TaskRouter->>Worker: Check worker.running and len(worker.workers)
-    Worker-->>TaskRouter: Return status
-    TaskRouter-->>Client: Return HealthResponse
+    TaskRouter->>Worker: Read worker.running, worker.worker_pool.worker_count and worker.queue.qsize
+    Worker-->>TaskRouter: Return values
+    TaskRouter-->>Client: 200, HealthResponse (status, worker_count, queue_size)

@@ -4,7 +4,14 @@ A release is one run of `.github/workflows/release-pypi.yml`, started by hand. I
 publishes to PyPI, then creates the tag and the GitHub release. Do not create the GitHub release yourself: a release
 made on the Releases page publishes nothing.
 
-## 1. Set the version
+## 1. Update the README and docs
+
+Every release brings the documentation up to date before anything is published. Check `README.md`, the diagrams in
+`docs/` and this file against the code on `master` and the changes since the last release: examples, imports,
+signatures and defaults, the API routes, the extras and the supported Python versions. Fix what is wrong through a
+pull request and merge it first.
+
+## 2. Set the version
 
 `pyproject.toml` on `master` must hold the version being released. If it does not, bump it through a pull request:
 
@@ -15,7 +22,7 @@ git commit -am "chore: release 0.6.0"
 
 Follow [SemVer](https://semver.org/): MAJOR for breaking changes, MINOR for new features, PATCH for fixes.
 
-## 2. Start the release
+## 3. Start the release
 
 ```bash
 gh workflow run release-pypi.yml --ref master -f version=0.6.0 -f notes="$(cat notes.md)"

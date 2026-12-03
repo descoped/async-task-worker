@@ -13,6 +13,8 @@ A robust asynchronous task worker system for Python applications with built-in c
 
 ```bash
 pip install async-task-worker
+# or
+uv add async-task-worker
 ```
 
 Optional features are installed as extras:
@@ -67,7 +69,7 @@ The system follows a modular, decoupled design:
 2. **WorkerPool**: Handles worker lifecycle and task execution processing
 3. **TaskQueue**: Manages prioritized task queuing and retrieval
 4. **TaskExecutor**: Executes individual tasks with timeout and caching
-5. **TaskRegistry**: Provides a global registry for task handlers
+5. **Task registry** (`async_task_worker.registry`): Module-level functions (`task`, `register_task`, `get_task_function`, `get_all_task_types`) over one global registry of task handlers
 6. **AsyncCacheAdapter**: Provides integration with the async_cache package for efficient result caching
 
 The workflow proceeds as follows:
@@ -76,7 +78,7 @@ The workflow proceeds as follows:
 2. Worker coroutines from the `WorkerPool` pick tasks from the queue based on priority
 3. The `TaskExecutor` executes the task function and captures results or errors
 4. Task status and progress are tracked in a `TaskInfo` object maintained by the `AsyncTaskWorker`
-5. Progress updates can be reported back via callbacks
+5. Progress reported through the task's `progress_callback` updates `TaskInfo.progress` while the task runs
 6. Results can optionally be cached for future reuse
 
 ```python
@@ -145,7 +147,7 @@ async def main():
 
       # Monitor task progress
       while True:
-         info = worker.get_task_info(task_id)
+         info = await worker.get_task_info(task_id)
          print(f"Progress: {info.progress * 100:.1f}%")
 
          if info.status not in ("pending", "running"):
@@ -154,7 +156,7 @@ async def main():
          await asyncio.sleep(0.5)
 
       # Get task result
-      info = worker.get_task_info(task_id)
+      info = await worker.get_task_info(task_id)
       if info.status == "completed":
          print(f"Result: {info.result}")
       else:
@@ -183,19 +185,27 @@ There are two ways to work with tasks:
 ##### Method 1: Direct Function References
 
 ```python
+from async_task_worker import task
+
+
 # Define and register a task
 @task("process_data")
 async def process_data(data, progress_callback=None):
     # Task implementation
     return result
 
-# Execute by passing the function directly
-task_id = await worker.add_task(process_data, data)
+
+async def submit(worker, data):
+    # Execute by passing the function directly
+    task_id = await worker.add_task(process_data, data)
 ```
 
 ##### Method 2: Task Type References
 
 ```python
+from async_task_worker import get_task_function, task
+
+
 # Define and register a task
 @task("process_data")
 async def process_data(data, progress_callback=None):
@@ -203,13 +213,12 @@ async def process_data(data, progress_callback=None):
    return result
 
 
-# Get the function from the registry by task type name
-from async_task_worker import get_task_function
+async def submit(worker, data):
+   # Get the function from the registry by task type name (a coroutine)
+   task_func = await get_task_function("process_data")
 
-task_func = get_task_function("process_data")
-
-# Execute the task
-task_id = await worker.add_task(task_func, data)
+   # Execute the task
+   return await worker.add_task(task_func, data)
 ```
 
 The second method is particularly useful when:
@@ -232,8 +241,10 @@ async def process_data_task(data):
     return {"processed": True}
 
 
-# Get a registered task function
-task_func = get_task_function("process_data")
+async def lookup():
+    # Get a registered task function (the registry lookups are coroutines)
+    task_func = await get_task_function("process_data")
+    return task_func
 ```
 
 ### Task Functions and Progress Reporting
@@ -266,6 +277,8 @@ async def process_items(items, progress_callback=None):
 The `AsyncTaskWorker` class manages all aspects of task execution:
 
 ```python
+from async_task_worker import AsyncTaskWorker
+
 worker = AsyncTaskWorker(
     max_workers=10,              # Maximum number of concurrent tasks
     task_timeout=None,           # Default timeout for tasks in seconds (None = no timeout)
@@ -273,9 +286,16 @@ worker = AsyncTaskWorker(
     cache_enabled=False,         # Whether to enable result caching
     cache_ttl=3600,              # Default cache TTL in seconds (1 hour)
     cache_max_size=1000,         # Maximum cache entries (LRU eviction)
-    cache_adapter=None           # Custom cache adapter (defaults to in-memory)
+    cache_adapter=None,          # Custom cache adapter (defaults to an in-memory AsyncCacheAdapter)
+    cache_cleanup_interval=900,  # Seconds between cleanups of stale cache entry mappings (0 = disabled)
+    max_queue_size=None,         # Maximum number of queued tasks (None = unbounded)
+    task_retention_days=7,       # Days to keep finished tasks (None = keep forever)
+    cleanup_interval=3600        # Seconds between cleanups of old finished tasks
 )
 ```
+
+When you pass `cache_adapter`, the `cache_enabled`, `cache_ttl`, `cache_max_size` and `cache_cleanup_interval`
+arguments are not applied to it: the adapter's own `enabled`, `default_ttl`, `max_size` and `cleanup_interval` count.
 
 #### Task Registration
 
@@ -335,21 +355,22 @@ When you add a task to the worker:
 5. When complete, you can access the result or error
 
 ```python
-# Add a task
-task_id = await worker.add_task(
-    process_items,  # Task function
-    ["item1", "item2", "item3"],  # Args
-    priority=1,  # Lower number = higher priority
-    metadata={"description": "Processing batch"}  # Optional metadata
-)
+async def run(worker):
+    # Add a task
+    task_id = await worker.add_task(
+        process_items,  # Task function
+        ["item1", "item2", "item3"],  # Args
+        priority=1,  # Lower number = higher priority
+        metadata={"description": "Processing batch"}  # Optional metadata
+    )
 
-# Check status
-task_info = worker.get_task_info(task_id)
-print(f"Status: {task_info.status}, Progress: {task_info.progress:.0%}")
+    # Check status
+    task_info = await worker.get_task_info(task_id)
+    print(f"Status: {task_info.status}, Progress: {task_info.progress:.0%}")
 
-# Get result when complete
-if task_info.status == "completed":
-    result = task_info.result
+    # Get result when complete
+    if task_info.status == "completed":
+        result = task_info.result
 ```
 
 ### Task Management
@@ -357,63 +378,69 @@ if task_info.status == "completed":
 #### Adding Tasks
 
 ```python
-# Basic usage
-task_id = await worker.add_task(my_task, arg1, arg2)
+async def add_tasks(worker, my_task, arg1, arg2, val1, val2):
+    # Basic usage
+    task_id = await worker.add_task(my_task, arg1, arg2)
 
-# With all options
-task_id = await worker.add_task(
-    my_task,                   # Task function or get_task_function("task_type")
-    arg1, arg2,                # Positional arguments passed to task
-    kw1=val1, kw2=val2,        # Keyword arguments passed to task
-    priority=0,                # Task priority (lower number = higher priority)
-    task_id="custom-id",       # Custom task ID (default: auto-generated UUID)
-    metadata={"key": "value"}, # Custom metadata to store with task
-    timeout=30,                # Task-specific timeout in seconds
-    use_cache=True,            # Whether to use cache for this task
-    cache_ttl=60               # Custom TTL for this task's cache entry
-)
+    # With all options
+    task_id = await worker.add_task(
+        my_task,                   # Task function or await get_task_function("task_type")
+        arg1, arg2,                # Positional arguments passed to task
+        kw1=val1, kw2=val2,        # Keyword arguments passed to task
+        priority=0,                # Task priority (lower number = higher priority)
+        task_id="custom-id",       # Custom task ID (default: auto-generated UUID)
+        metadata={"key": "value"}, # Custom metadata to store with task
+        timeout=30,                # Task-specific timeout in seconds
+        use_cache=True,            # Whether to use cache for this task
+        cache_ttl=60,              # Custom TTL for this task's cache entry
+        cache_key_fn=None          # Custom cache key function (default: function name and arguments)
+    )
 ```
 
 #### Tracking Tasks
 
 ```python
-# Get information about a specific task
-info = worker.get_task_info(task_id)
-print(f"Task ID: {info.id}")
-print(f"Status: {info.status}")  # 'pending', 'running', 'completed', 'failed', 'cancelled'
-print(f"Progress: {info.progress * 100:.1f}%")
-print(f"Created: {info.created_at}")
-print(f"Started: {info.started_at}")
-print(f"Completed: {info.completed_at}")
-print(f"Result: {info.result}")  # Only for completed tasks
-print(f"Error: {info.error}")  # Only for failed tasks
-print(f"Metadata: {info.metadata}")
-
-# Get multiple tasks with filtering
 from datetime import timedelta
+
 from async_task_worker import TaskStatus
 
-tasks = worker.get_all_tasks(
-   status=TaskStatus.COMPLETED,  # Filter by status
-   limit=10,  # Maximum number to return
-   older_than=timedelta(hours=1)  # Filter by age
-)
 
-# Tasks are sorted by creation time (newest first)
-for task in tasks:
-   print(f"{task.id}: {task.status}")
+async def track(worker, task_id):
+    # Get information about a specific task
+    info = await worker.get_task_info(task_id)
+    print(f"Task ID: {info.id}")
+    print(f"Status: {info.status}")  # 'pending', 'running', 'completed', 'failed', 'cancelled'
+    print(f"Progress: {info.progress * 100:.1f}%")
+    print(f"Created: {info.created_at}")
+    print(f"Started: {info.started_at}")
+    print(f"Completed: {info.completed_at}")
+    print(f"Result: {info.result}")  # Only for completed tasks
+    print(f"Error: {info.error}")  # Only for failed tasks
+    print(f"Metadata: {info.metadata}")
+
+    # Get multiple tasks with filtering
+    tasks = await worker.get_all_tasks(
+       status=TaskStatus.COMPLETED,  # Filter by one status
+       limit=10,  # Maximum number to return
+       older_than=timedelta(hours=1)  # Filter by age
+    )
+
+    # Tasks are sorted by creation time (newest first)
+    for task in tasks:
+       print(f"{task.id}: {task.status}")
 ```
 
 #### Task Cancellation
 
 ```python
-# Cancel a task (running or pending)
-cancelled = await worker.cancel_task(task_id)
+async def cancel(worker, task_id):
+    # Cancel a task (running or pending)
+    cancelled = await worker.cancel_task(task_id)
 
-if cancelled:
-    print("Task was cancelled successfully")
-else:
-    print("Task could not be cancelled (not found or already finished)")
+    if cancelled:
+        print("Task was cancelled successfully")
+    else:
+        print("Task could not be cancelled (not found or already finished)")
 ```
 
 #### Waiting for Tasks
@@ -421,27 +448,30 @@ else:
 The worker provides ways to wait for task completion:
 
 ```python
-# Get a future that resolves when the task completes
-future = worker.get_task_future(task_id)
+from async_task_worker import TaskError
 
-try:
-    # Will raise exception if task fails
-    result = await future
-    print(f"Task completed with result: {result}")
-except asyncio.CancelledError:
-    print("Task was cancelled")
-except Exception as e:
-    print(f"Task failed: {str(e)}")
 
-# Wait for multiple tasks
-futures = worker.get_task_futures([task_id1, task_id2])
-results = await asyncio.gather(*futures, return_exceptions=True)
+async def wait(worker, task_id, task_id1, task_id2):
+    # Get a future that resolves when the task completes
+    future = await worker.get_task_future(task_id)
 
-for i, result in enumerate(results):
-    if isinstance(result, Exception):
-        print(f"Task {i} failed: {result}")
-    else:
-        print(f"Task {i} result: {result}")
+    try:
+        # Raises TaskError if the task fails or is cancelled
+        result = await future
+        print(f"Task completed with result: {result}")
+    except TaskError as e:
+        # A cancelled task fails with a TaskError ("Task cancelled"), not asyncio.CancelledError
+        print(f"Task failed or was cancelled: {e}")
+
+    # Wait for multiple tasks: results in the same order as the IDs.
+    # Raises TimeoutError on timeout, and a TaskError if one of the tasks failed or was cancelled.
+    results = await worker.wait_for_tasks([task_id1, task_id2], timeout=30)
+
+    for task_id, result in zip([task_id1, task_id2], results):
+        print(f"Task {task_id} result: {result}")
+
+    # Wait for whichever task completes first: returns (result, task_id)
+    result, first_task_id = await worker.wait_for_any_task([task_id1, task_id2], timeout=30)
 ```
 
 ### Context Manager Support
@@ -449,6 +479,9 @@ for i, result in enumerate(results):
 The worker can be used as an async context manager:
 
 ```python
+from async_task_worker import AsyncTaskWorker
+
+
 async def main():
     async with AsyncTaskWorker(max_workers=5) as worker:
         # Worker is automatically started
@@ -523,12 +556,15 @@ The task worker includes an optional caching system that stores task results to 
 
 #### How Caching Works
 
-1. **Flexible Cache Key Generation**: A unique key is created for each task based on:
+1. **Flexible Cache Key Generation**: By default (`default_task_cache_key_fn` in `async_task_worker.core`), the key
+   is built from:
    - Task function name
    - Positional arguments
    - Keyword arguments
-   - Optional task metadata
-   - User-defined custom key functions
+
+   The task ID is left out, so tasks calling the same function with the same arguments share one cache entry. A
+   per-task `cache_key_fn` can build the key from other parts of the context instead, including the task's
+   `metadata` (see [Customizable Cache Key Generation](#customizable-cache-key-generation)).
 
 2. **Lookup Process**:
    - Before executing a task, the worker checks if the result is already in cache
@@ -544,6 +580,8 @@ The task worker includes an optional caching system that stores task results to 
 #### Global Cache Settings
 
 ```python
+from async_task_worker import AsyncTaskWorker
+
 # Enable caching with default settings
 worker = AsyncTaskWorker(
     cache_enabled=True,        # Enable the cache
@@ -552,47 +590,51 @@ worker = AsyncTaskWorker(
     cache_cleanup_interval=900 # Cleanup interval for stale mappings (15 min)
 )
 
-# Disable cache globally but allow per-task override
+# Disable the cache (the default). Per-task use_cache=True has no effect then.
 worker = AsyncTaskWorker(
     cache_enabled=False        # Globally disabled
 )
 
-# Disable automatic cleanup of stale mappings
+# Disable automatic cleanup of stale entry ID mappings
 worker = AsyncTaskWorker(
     cache_enabled=True,
-    cleanup_interval=0         # Disable automatic cleanup
+    cache_cleanup_interval=0   # Disable automatic mapping cleanup
 )
 ```
+
+Do not confuse `cache_cleanup_interval` with `cleanup_interval`: the latter sets how often old finished tasks are
+removed (see `task_retention_days`) and must be greater than 0.
 
 #### Per-Task Cache Options
 
 ```python
-# Override global cache settings for specific task
-task_id = await worker.add_task(
-    my_task,
-    arg1,
-    arg2,
-    use_cache=True,           # Enable caching for this task
-    cache_ttl=120,            # Custom TTL: 2 minutes
-    metadata={"version": "1.2"} # Optional metadata for key generation
-)
+async def per_task_options(worker, my_task, arg1, arg2, my_custom_key_function):
+    # Override global cache settings for specific task (only when the worker's cache is enabled)
+    task_id = await worker.add_task(
+        my_task,
+        arg1,
+        arg2,
+        use_cache=True,           # Use the cache for this task (the default)
+        cache_ttl=120,            # Custom TTL: 2 minutes
+        metadata={"version": "1.2"} # Stored with the task; also passed to cache_key_fn (the default key ignores it)
+    )
 
-# Bypass cache for a specific task even if globally enabled
-task_id = await worker.add_task(
-    my_task,
-    arg1,
-    arg2,
-    use_cache=False           # Disable caching for this task
-)
+    # Bypass cache for a specific task even if globally enabled
+    task_id = await worker.add_task(
+        my_task,
+        arg1,
+        arg2,
+        use_cache=False           # Disable caching for this task
+    )
 
-# Use a custom cache key function
-task_id = await worker.add_task(
-    my_task,
-    arg1, 
-    arg2,
-    use_cache=True,
-    cache_key_fn=my_custom_key_function  # Custom cache key generator
-)
+    # Use a custom cache key function
+    task_id = await worker.add_task(
+        my_task,
+        arg1, 
+        arg2,
+        use_cache=True,
+        cache_key_fn=my_custom_key_function  # Custom cache key generator: context dict -> str
+    )
 ```
 
 ### Using the Cache Adapter
@@ -600,14 +642,14 @@ task_id = await worker.add_task(
 AsyncTaskWorker uses `AsyncCacheAdapter` which provides a clean integration with the `async_cache` package, enabling efficient caching with flexible key generation and storage strategies:
 
 ```python
-from async_task_worker import AsyncCacheAdapter
+from async_task_worker import AsyncCacheAdapter, AsyncTaskWorker
 from async_cache.adapters import RedisCacheAdapter
 
 # Using Redis as a cache backend
 import redis.asyncio as redis
 
 redis_client = redis.Redis(host='localhost', port=6379, db=0)
-redis_adapter = RedisCacheAdapter(redis_client)
+redis_adapter = RedisCacheAdapter(client=redis_client)  # or RedisCacheAdapter(host="localhost", port=6379)
 
 cache_adapter = AsyncCacheAdapter(
     default_ttl=3600,          # Default TTL: 1 hour
@@ -615,14 +657,14 @@ cache_adapter = AsyncCacheAdapter(
     max_serialized_size=5_242_880,  # 5MB max serialized size
     validate_keys=True,        # Validate cache keys
     cleanup_interval=900,      # Cleanup every 15 minutes
-    adapter=redis_adapter      # Use Redis adapter
+    adapter=redis_adapter      # Storage backend (default: MemoryCacheAdapter(max_size))
 )
 
-# Then pass to AsyncTaskWorker
+# Then pass to AsyncTaskWorker. The adapter's own enabled/default_ttl settings apply;
+# the worker's cache_enabled and cache_ttl arguments are not used for a given adapter.
 worker = AsyncTaskWorker(
     max_workers=5,
-    cache_adapter=cache_adapter,
-    cache_enabled=True
+    cache_adapter=cache_adapter
 )
 ```
 
@@ -636,13 +678,16 @@ Each cache key function receives a context dictionary containing:
 
 ```python
 context = {
-    "func_name": "task_function_name",
-    "args": (arg1, arg2, ...),  # Positional arguments
-    "kwargs": {"key1": value1, ...},  # Keyword arguments
-    "entry_id": "unique-id",  # Optional task/entry ID
-    "metadata": {"version": "1.0", ...}  # Optional metadata
+    "fn_name": "task_function_name",
+    "args": ("arg1", "arg2"),  # Positional arguments
+    "kwargs": {"key1": "value1"},  # Keyword arguments (without progress_callback)
+    "entry_id": "task_function_name:<task_id>",  # Entry ID the worker records for the task
+    "metadata": {"version": "1.0"}  # The task's metadata, present only if the task has any
 }
 ```
+
+Without a `cache_key_fn`, the worker uses `default_task_cache_key_fn`, which joins `fn_name`, `args` and `kwargs`,
+e.g. `process_data:(1, 2):{'mode': 'fast'}`.
 
 #### Basic Custom Key Function
 
@@ -651,18 +696,20 @@ You can create a custom key function to control exactly how cache keys are gener
 ```python
 def version_based_key(context):
     """Generate a cache key based on function name and version."""
-    func = context["func_name"]
+    func = context["fn_name"]
     version = context.get("metadata", {}).get("version", "1.0")
     return f"{func}:v{version}"
 
-# Use the custom key function
-task_id = await worker.add_task(
-    process_data,
-    dataset,
-    use_cache=True,
-    metadata={"version": "2.0"},
-    cache_key_fn=version_based_key
-)
+
+async def add_versioned(worker, process_data, dataset):
+    # Use the custom key function
+    task_id = await worker.add_task(
+        process_data,
+        dataset,
+        use_cache=True,
+        metadata={"version": "2.0"},
+        cache_key_fn=version_based_key
+    )
 ```
 
 #### Composable Cache Keys
@@ -675,20 +722,22 @@ from async_cache import compose_key_functions, extract_key_component
 # Create component extractors
 user_id = extract_key_component("kwargs.user_id")
 api_version = extract_key_component("metadata.version")
-func_name = extract_key_component("func_name")
+func_name = extract_key_component("fn_name")
 
 # Compose them into a single key function
 composite_key = compose_key_functions(func_name, user_id, api_version)
 
-# Use the composite key function 
-task_id = await worker.add_task(
-    get_user_data,
-    user_id=123,
-    use_cache=True,
-    metadata={"version": "v2"},
-    cache_key_fn=composite_key
-)
-# Will generate a key like: "get_user_data:123:v2"
+
+async def add_user_data(worker, get_user_data):
+    # Use the composite key function 
+    task_id = await worker.add_task(
+        get_user_data,
+        user_id=123,
+        use_cache=True,
+        metadata={"version": "v2"},
+        cache_key_fn=composite_key
+    )
+    # Will generate a key like: "get_user_data:123:v2"
 ```
 
 #### Key Component Decorator
@@ -714,63 +763,76 @@ def timestamp(context):
 # Compose named components
 composite_key = compose_key_functions(user_component, region_component, timestamp)
 
-# Use in a task
-task_id = await worker.add_task(
-    get_regional_data,
-    user_id=123,
-    region="eu-west",
-    use_cache=True,
-    metadata={"timestamp": "2023-04-01"},
-    cache_key_fn=composite_key
-)
-# Will generate a key like: "user:123:region:eu-west:timestamp:2023-04-01"
+
+async def add_regional(worker, get_regional_data):
+    # Use in a task
+    task_id = await worker.add_task(
+        get_regional_data,
+        user_id=123,
+        region="eu-west",
+        use_cache=True,
+        metadata={"timestamp": "2023-04-01"},
+        cache_key_fn=composite_key
+    )
+    # Will generate a key like: "user:123:region:eu-west:timestamp:2023-04-01"
 ```
 
 #### Cache Utilities
 
 ```python
-# Temporarily disable the cache (context manager)
-async with worker.cache._cache.temporarily_disabled():
-    # Cache operations in this block will be skipped
-    result = await worker.add_task(my_task, arg1, arg2, use_cache=True)
-    # The cache is actually bypassed despite use_cache=True
+async def cache_utilities(worker, my_task, arg1, arg2):
+    # Bypass the cache for one task
+    task_id = await worker.add_task(my_task, arg1, arg2, use_cache=False)
 
-# Generate a composite entry ID for consistent cache access
-func_name = "my_func"
-task_id = "b4fd93c8-57e3-4fea-bcc6-04be7499b28f"
-entry_id = task_worker.cache.generate_entry_id(func_name, task_id)
+    # Turn the cache off and on for the whole worker. Tasks run later on a worker,
+    # so the setting that counts is the one in effect when the task executes.
+    worker.cache.enabled = False
+    # ...
+    worker.cache.enabled = True
 
-# Get cached result using the composite entry ID
-hit, result = await task_worker.cache.get_by_task_id(entry_id)
-if hit:
-    print(f"Retrieved cached result: {result}")
+    # Generate a composite entry ID for consistent cache access
+    func_name = "my_func"  # the task function's __name__
+    task_id = "b4fd93c8-57e3-4fea-bcc6-04be7499b28f"
+    entry_id = worker.cache.generate_entry_id(func_name, task_id)  # "my_func:b4fd93c8-..."
 
-# Invalidate cache by the same entry ID
-success = await task_worker.cache.invalidate_by_task_id(entry_id)
-if success:
-    print("Cache entry successfully invalidated")
+    # Get cached result using the composite entry ID
+    hit, result = await worker.cache.get_by_task_id(entry_id)
+    if hit:
+        print(f"Retrieved cached result: {result}")
 
-# Control the background cleanup task
-await task_worker.cache.start_cleanup_task()  # Start periodic cleanup
-await task_worker.cache.stop_cleanup_task()   # Stop periodic cleanup
+    # Invalidate cache by the same entry ID
+    success = await worker.cache.invalidate_by_task_id(entry_id)
+    if success:
+        print("Cache entry successfully invalidated")
+
+    # Control the background cleanup task (the worker starts and stops it for you)
+    await worker.cache.start_cleanup_task()  # Start periodic cleanup
+    await worker.cache.stop_cleanup_task()   # Stop periodic cleanup
 ```
 
 ### Cache Management
 
 ```python
-# Invalidate a specific cache entry
-invalidated = await worker.invalidate_cache(my_task, arg1, arg2)
-if invalidated:
-   print("Cache entry was removed")
-
-# Invalidate using task type name
 from async_task_worker import get_task_function
 
-task_func = get_task_function("my_task_type")
-invalidated = await worker.invalidate_cache(task_func, arg1, arg2)
 
-# Clear the entire cache
-await worker.clear_cache()
+async def manage_cache(worker, my_task, arg1, arg2, my_custom_key_function):
+    # Invalidate a specific cache entry
+    invalidated = await worker.invalidate_cache(my_task, arg1, arg2)
+    if invalidated:
+       print("Cache entry was removed")
+
+    # Invalidate using task type name
+    task_func = await get_task_function("my_task_type")
+    invalidated = await worker.invalidate_cache(task_func, arg1, arg2)
+
+    # A task added with its own cache_key_fn (and metadata the key uses) is invalidated with the same ones
+    invalidated = await worker.invalidate_cache(
+        my_task, arg1, arg2, cache_key_fn=my_custom_key_function, metadata={"version": "1.2"}
+    )
+
+    # Clear the entire cache
+    await worker.clear_cache()
 ```
 
 ### Cache Adapters
@@ -778,12 +840,12 @@ await worker.clear_cache()
 The `async_cache` package provides several cache adapters that can be used with AsyncTaskWorker:
 
 1. **MemoryCacheAdapter**: In-memory LRU cache (default)
-2. **RedisCacheAdapter**: Redis-backed distributed cache
+2. **RedisCacheAdapter**: Redis-backed distributed cache. Install it with `pip install "async-task-worker[redis]"`.
 
 ```python
 # Using Memory Adapter (default)
 from async_cache.adapters import MemoryCacheAdapter
-from async_task_worker import AsyncCacheAdapter
+from async_task_worker import AsyncCacheAdapter, AsyncTaskWorker
 
 memory_adapter = MemoryCacheAdapter(max_size=10000)
 cache_adapter = AsyncCacheAdapter(adapter=memory_adapter)
@@ -793,15 +855,15 @@ from async_cache.adapters import RedisCacheAdapter
 import redis.asyncio as redis
 
 redis_client = redis.Redis(host='localhost', port=6379, db=0)
-redis_adapter = RedisCacheAdapter(redis_client, 
-                                 key_prefix="tasks:",
-                                 serializer="msgpack")
+redis_adapter = RedisCacheAdapter(client=redis_client, key_prefix="tasks:")
+# or let the adapter create the client:
+# redis_adapter = RedisCacheAdapter(host="localhost", port=6379, db=0, key_prefix="tasks:")
 
-cache_adapter = AsyncCacheAdapter(adapter=redis_adapter)
+cache_adapter = AsyncCacheAdapter(adapter=redis_adapter, default_ttl=3600)
 
-# Pass to AsyncTaskWorker
+# Pass to AsyncTaskWorker. Caching is on through the adapter (enabled=True by default);
+# the worker's cache_enabled and cache_ttl arguments are not applied to a given adapter.
 worker = AsyncTaskWorker(
-   cache_enabled=True,
    cache_adapter=cache_adapter
 )
 ```
@@ -811,51 +873,58 @@ worker = AsyncTaskWorker(
 #### Version-based Cache Invalidation
 
 ```python
-# Create a cache key function that includes API version
+# Create a cache key function that includes the user and the API version
 def versioned_cache_key(context):
-    func = context["func_name"]
+    func = context["fn_name"]
+    user_id = context["kwargs"].get("user_id")
     version = context.get("metadata", {}).get("api_version", "v1")
-    return f"{func}:{version}"
+    return f"{func}:{user_id}:{version}"
 
-# User requests data with v1 API
-task_id1 = await worker.add_task(
-    get_user_data,
-    user_id=123,
-    use_cache=True,
-    metadata={"api_version": "v1"},
-    cache_key_fn=versioned_cache_key
-)
 
-# Later, after API update, same data with v2 API
-# Will use a different cache key, not reusing v1 cached result
-task_id2 = await worker.add_task(
-    get_user_data,
-    user_id=123,
-    use_cache=True,
-    metadata={"api_version": "v2"},
-    cache_key_fn=versioned_cache_key
-)
+async def add_versioned_requests(worker, get_user_data):
+    # User requests data with v1 API
+    task_id1 = await worker.add_task(
+        get_user_data,
+        user_id=123,
+        use_cache=True,
+        metadata={"api_version": "v1"},
+        cache_key_fn=versioned_cache_key
+    )
+
+    # Later, after API update, same data with v2 API
+    # Will use a different cache key, not reusing v1 cached result
+    task_id2 = await worker.add_task(
+        get_user_data,
+        user_id=123,
+        use_cache=True,
+        metadata={"api_version": "v2"},
+        cache_key_fn=versioned_cache_key
+    )
 ```
 
 #### Multi-tenant Cache Isolation
 
 ```python
+from async_cache import compose_key_functions, extract_key_component
+
 # Create a key function that isolates cache by tenant
 tenant_key = compose_key_functions(
-    extract_key_component("func_name"),
+    extract_key_component("fn_name"),
     extract_key_component("metadata.tenant_id"),
-    extract_key_component("args.0")  # First arg value
+    lambda ctx: str(ctx["args"][0])  # First arg value (extract_key_component reads dict keys only)
 )
 
-# Different tenants share same function but get isolated cache
-for tenant_id in ["tenant1", "tenant2", "tenant3"]:
-    task_id = await worker.add_task(
-        process_data,
-        "sample_data",
-        use_cache=True,
-        metadata={"tenant_id": tenant_id},
-        cache_key_fn=tenant_key
-    )
+
+async def add_tenant_tasks(worker, process_data):
+    # Different tenants share same function but get isolated cache
+    for tenant_id in ["tenant1", "tenant2", "tenant3"]:
+        task_id = await worker.add_task(
+            process_data,
+            "sample_data",
+            use_cache=True,
+            metadata={"tenant_id": tenant_id},
+            cache_key_fn=tenant_key
+        )
 ```
 
 ### Automatic Cleanup of Stale Mappings
@@ -863,35 +932,40 @@ for tenant_id in ["tenant1", "tenant2", "tenant3"]:
 The cache system includes an automatic cleanup mechanism to prevent memory leaks from orphaned task ID mappings when cache entries expire through TTL:
 
 ```python
-# Configure a worker with cleanup enabled
-worker = AsyncTaskWorker(
-    cache_enabled=True,
-    cache_ttl=3600,            # 1 hour cache TTL
-    cleanup_interval=900       # Clean up stale mappings every 15 minutes
-)
+from async_task_worker import AsyncTaskWorker
 
-# The sequence of events:
-# 1. Add a task with caching enabled
-task_id = await worker.add_task(
-    process_data, 
-    dataset,
-    use_cache=True,
-    cache_ttl=60               # 1 minute TTL
-)
 
-# 2. The task_id is mapped to its cache key in task_key_map
+async def cleanup_example(process_data, dataset):
+    # Configure a worker with cleanup enabled
+    worker = AsyncTaskWorker(
+        cache_enabled=True,
+        cache_ttl=3600,              # 1 hour cache TTL
+        cache_cleanup_interval=900   # Clean up stale mappings every 15 minutes
+    )
+    await worker.start()
 
-# 3. After 1 minute, the cache entry expires due to TTL
+    # The sequence of events:
+    # 1. Add a task with caching enabled
+    task_id = await worker.add_task(
+        process_data, 
+        dataset,
+        use_cache=True,
+        cache_ttl=60               # 1 minute TTL
+    )
 
-# 4. Without cleanup, the mapping would remain in memory indefinitely
+    # 2. The task's entry ID ("process_data:<task_id>") is mapped to its cache key in entry_key_map
 
-# 5. With cleanup enabled, the background task periodically checks
-#    all mappings and removes any where the cache entry is gone
+    # 3. After 1 minute, the cache entry expires due to TTL
 
-# 6. Result: No memory leaks from expired cache entries
+    # 4. Without cleanup, the mapping would remain in memory indefinitely
+
+    # 5. With cleanup enabled, the background task periodically checks
+    #    all mappings and removes any where the cache entry is gone
+
+    # 6. Result: No memory leaks from expired cache entries
 ```
 
-The cleanup task starts automatically with the worker and runs at the configured interval. It only removes mappings when the actual cache entries have expired or been removed, ensuring that all valid mappings are preserved.
+The cleanup task starts automatically with the worker (unless `cache_cleanup_interval` is 0) and runs at the configured interval. It only removes mappings when the actual cache entries have expired or been removed, ensuring that all valid mappings are preserved.
 
 ## Advanced Usage
 
@@ -902,17 +976,19 @@ The task registry provides ways to discover and lookup registered tasks:
 ```python
 from async_task_worker import get_task_function, get_all_task_types
 
-# Get all registered task types
-task_types = get_all_task_types()
-print(f"Available tasks: {task_types}")
 
-# Get a task function by type
-task_func = get_task_function("process_data")
-if task_func:
-   # Execute the task
-   task_id = await worker.add_task(task_func, data)
-else:
-   print("Task type not found")
+async def run_by_type(worker, data):
+   # Get all registered task types
+   task_types = await get_all_task_types()
+   print(f"Available tasks: {task_types}")
+
+   # Get a task function by type
+   task_func = await get_task_function("process_data")
+   if task_func:
+      # Execute the task
+      return await worker.add_task(task_func, data)
+   else:
+      print("Task type not found")
 ```
 
 ### Manual Task Registration
@@ -920,7 +996,7 @@ else:
 Besides the decorator, you can manually register tasks:
 
 ```python
-from async_task_worker import register_task
+from async_task_worker import get_task_function, register_task
 
 
 async def my_task(data):
@@ -928,12 +1004,14 @@ async def my_task(data):
    return result
 
 
-# Register the task
+# Register the task (synchronous)
 register_task("custom_task", my_task)
 
-# Later, retrieve and execute
-task_func = get_task_function("custom_task")
-task_id = await worker.add_task(task_func, data)
+
+async def run_custom(worker, data):
+   # Later, retrieve and execute
+   task_func = await get_task_function("custom_task")
+   return await worker.add_task(task_func, data)
 ```
 
 ### Progress Reporting
@@ -941,6 +1019,11 @@ task_id = await worker.add_task(task_func, data)
 Tasks can report progress through the `progress_callback` parameter:
 
 ```python
+import asyncio
+
+from async_task_worker import task
+
+
 @task("long_running_task")
 async def long_running_task(items, progress_callback=None):
     total = len(items)
@@ -961,54 +1044,74 @@ async def long_running_task(items, progress_callback=None):
     return "Completed"
 ```
 
-The progress is stored in the task info and can be retrieved with `get_task_info()`.
+The worker passes `progress_callback` only to functions that declare it (or accept `**kwargs`); values are clamped
+to 0.0-1.0. Progress reaches `TaskInfo.progress` while the task runs and can be read with
+`await worker.get_task_info(task_id)`. Updates are throttled by `ProgressUpdateStrategy`: one is applied when at least 0.1 s
+has passed or progress moved by at least 0.02 since the last applied update, and 1.0 is always applied.
+`TaskInfo.get_current_progress()` returns the latest reported value, including a throttled one. Progress is set to
+1.0 when the task completes.
 
 ## Error Handling
 
 The task worker captures exceptions raised by tasks:
 
 ```python
+import asyncio
+
+from async_task_worker import TaskStatus, task
+
+
 @task("might_fail")
 async def might_fail(value):
     if value < 0:
         raise ValueError("Value cannot be negative")
     return value * 2
 
-# Execute task that will fail
-task_id = await worker.add_task(might_fail, -5)
 
-# Check the result
-info = worker.get_task_info(task_id)
-assert info.status == TaskStatus.FAILED
-print(f"Task failed: {info.error}")  # "Value cannot be negative"
+async def run(worker):
+    # Execute task that will fail
+    task_id = await worker.add_task(might_fail, -5)
+    await asyncio.sleep(1)  # or wait with worker.get_task_future(task_id)
+
+    # Check the result
+    info = await worker.get_task_info(task_id)
+    assert info.status == TaskStatus.FAILED
+    # The stored error contains the original message, e.g.
+    # "Task <id>: [ErrorCategory.TASK_EXECUTION] Task execution failed: Value cannot be negative"
+    assert "Value cannot be negative" in info.error
 ```
 
 ## API Reference
 
 ### AsyncTaskWorker
 
-- `__init__(max_workers=10, task_timeout=None, cache_adapter=None, cache_enabled=False, cache_ttl=3600)`: Initialize worker pool
-- `start()`: Start the worker pool
-- `stop(timeout=5.0)`: Stop the worker pool
-- `add_task(task_func, *args, priority=0, task_id=None, metadata=None, use_cache=None, cache_ttl=None, cache_key_fn=None, **kwargs)`: Add a task to the queue
-- `get_task_info(task_id)`: Get information about a task
-- `get_all_tasks(status=None, limit=None, older_than=None)`: Get filtered list of tasks
-- `cancel_task(task_id)`: Cancel a running or pending task
-- `get_task_future(task_id)`: Get a future that resolves when the task completes
-- `wait_for_tasks(task_ids, timeout=None)`: Wait for multiple tasks to complete
-- `wait_for_any_task(task_ids, timeout=None)`: Wait for any of the specified tasks to complete
-- `invalidate_cache(task_func, *args, cache_key_fn=None, **kwargs)`: Invalidate a specific cache entry
-- `clear_cache()`: Clear all cache entries
+Methods marked *async* are coroutines and must be awaited. The worker is also an async context manager
+(`async with AsyncTaskWorker(...) as worker:` starts and stops it).
+
+- `__init__(max_workers=10, task_timeout=None, worker_poll_interval=1.0, cache_enabled=False, cache_ttl=3600, cache_max_size=1000, cache_adapter=None, cache_cleanup_interval=900, max_queue_size=None, task_retention_days=7, cleanup_interval=3600)`: Initialize the worker. `cache_enabled`, `cache_ttl`, `cache_max_size` and `cache_cleanup_interval` configure the default cache and are not applied to a given `cache_adapter`
+- `start()` *async*: Start the worker pool and the cleanup tasks
+- `stop(timeout=5.0)` *async*: Stop the worker pool
+- `add_task(task_func, *args, priority=0, task_id=None, metadata=None, timeout=None, use_cache=True, cache_ttl=None, cache_key_fn=None, **kwargs)` *async*: Add a task to the queue and return its ID. `cache_key_fn` receives a context dict with `fn_name`, `args`, `kwargs`, `entry_id` and `metadata` (default: `default_task_cache_key_fn`)
+- `get_task_info(task_id)` *async*: Get information about a task (`TaskInfo` or `None`)
+- `get_all_tasks(status=None, limit=None, older_than=None)` *async*: Get filtered list of tasks, newest first. `status` is one `TaskStatus`
+- `cancel_task(task_id)` *async*: Cancel a running or pending task
+- `get_task_future(task_id)` *async*: Get a future that resolves when the task completes (raises `KeyError` for an unknown task)
+- `wait_for_tasks(task_ids, timeout=None)` *async*: Wait for multiple tasks to complete; returns their results in order
+- `wait_for_any_task(task_ids, timeout=None)` *async*: Wait for any of the specified tasks to complete; returns `(result, task_id)`
+- `invalidate_cache(task_func, *args, cache_key_fn=None, metadata=None, **kwargs)` *async*: Invalidate a specific cache entry; pass the `cache_key_fn` and `metadata` the task was added with
+- `clear_cache()` *async*: Clear all cache entries
+- `get_cache()`: Get the cache adapter (also available as `worker.cache`)
+- `cleanup_old_tasks()` *async*: Remove finished tasks older than `task_retention_days`; returns the number removed (also run every `cleanup_interval` seconds)
 
 ### AsyncCacheAdapter
 
-- `__init__(default_ttl=None, enabled=True, max_serialized_size=10485760, validate_keys=False, cleanup_interval=900, max_size=1000)`: Initialize the cache adapter
+- `__init__(default_ttl=None, enabled=True, max_serialized_size=10485760, validate_keys=False, cleanup_interval=900, max_size=1000, adapter=None)`: Initialize the cache adapter. `adapter` is the storage backend, e.g. `RedisCacheAdapter` (default: `MemoryCacheAdapter(max_size)`)
 - `get(func_name, args, kwargs, cache_key_fn=None, task_id=None, metadata=None)`: Get cached result
 - `set(func_name, args, kwargs, result, ttl=None, cache_key_fn=None, task_id=None, metadata=None)`: Store result in cache
 - `invalidate(func_name, args, kwargs, cache_key_fn=None, task_id=None, metadata=None)`: Invalidate specific cache entry
 - `generate_entry_id(func_name, task_id)`: Generate a composite entry ID for cache operations
-- `get_by_task_id(task_id)`: Get cached result using only the task ID
-- `invalidate_by_task_id(task_id)`: Invalidate cache entry by task ID
+- `get_by_task_id(task_id)`: Get cached result by entry ID (from `generate_entry_id`); returns `(hit, result)`
+- `invalidate_by_task_id(task_id)`: Invalidate cache entry by entry ID (from `generate_entry_id`)
 - `clear()`: Clear the entire cache
 - `start_cleanup_task()`: Start the periodic cleanup task
 - `stop_cleanup_task()`: Stop the periodic cleanup task
@@ -1018,21 +1121,25 @@ print(f"Task failed: {info.error}")  # "Value cannot be negative"
 
 ### WorkerPool
 
-- `__init__(task_queue, task_executor, max_workers=10)`: Initialize the worker pool
-- `start()`: Start the worker pool
-- `stop(timeout=5.0)`: Stop the worker pool gracefully
-- `cancel_running_task(task_id)`: Cancel a task that is currently running in a worker
+- `__init__(task_queue, task_executor, max_workers=10, worker_poll_interval=1.0, on_task_start=None, on_task_complete=None, on_task_failed=None, on_task_cancelled=None, log_idle_workers=False, on_task_progress=None)`: Initialize the worker pool. The `on_task_*` status callbacks are coroutines; `on_task_progress(task_id, progress)` is a plain function
+- `start()` *async*: Start the worker pool
+- `stop(timeout=5.0)` *async*: Stop the worker pool gracefully
+- `cancel_running_task(task_id)` *async*: Cancel a task that is currently running in a worker
+- `active_tasks_count`: Property with the number of tasks currently running
+- `worker_count`: Property with the number of workers
 
 ### Task Registry
 
+Module-level functions in `async_task_worker.registry`, also exported from `async_task_worker`:
+
 - `@task(task_type)`: Decorator to register a task function
 - `register_task(task_type, task_func)`: Manually register a task function
-- `get_task_function(task_type)`: Get the function for a task type
-- `get_all_task_types()`: Get all registered task types
+- `get_task_function(task_type)` *async*: Get the function for a task type (`None` if not registered)
+- `get_all_task_types()` *async*: Get all registered task types
 
 ### API Router
 
-- `create_task_worker_router(worker, prefix="", tags=None)`: Create a FastAPI router for task management
+- `create_task_worker_router(worker, prefix="", tags=None)`: Create a FastAPI router for task management (import from `async_task_worker.api`)
 
 ## API Router - Control API for Task Worker (optional)
 
@@ -1049,7 +1156,8 @@ pip install "async-task-worker[api]"
 ```python
 from fastapi import FastAPI
 from contextlib import asynccontextmanager
-from async_task_worker import AsyncTaskWorker, create_task_worker_router
+from async_task_worker import AsyncTaskWorker
+from async_task_worker.api import create_task_worker_router
 
 # Create task worker
 worker = AsyncTaskWorker(max_workers=10, cache_enabled=True)
@@ -1075,6 +1183,11 @@ app.include_router(create_task_worker_router(worker))
 You can customize the router with the following options:
 
 ```python
+from async_task_worker import AsyncTaskWorker
+from async_task_worker.api import create_task_worker_router
+
+worker = AsyncTaskWorker()
+
 task_router = create_task_worker_router(
     worker,
     prefix="/api/v1",  # Add a URL prefix to all routes
@@ -1086,14 +1199,27 @@ task_router = create_task_worker_router(
 
 The router provides the following endpoints:
 
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| POST | `/tasks` | Submit a new task for execution |
-| GET | `/tasks/{task_id}` | Get status and results of a specific task |
-| DELETE | `/tasks/{task_id}` | Cancel a running or pending task |
-| GET | `/tasks` | List tasks with optional filtering |
-| GET | `/tasks/types` | Get a list of all registered task types |
-| GET | `/health` | Check the health of the task worker service |
+| Method | Endpoint | Description | Response |
+|--------|----------|-------------|----------|
+| POST | `/tasks` | Submit a new task for execution | 201, `TaskResponse` |
+| GET | `/tasks/{task_id}` | Get status and results of a specific task | 200, `TaskResponse` |
+| DELETE | `/tasks/{task_id}` | Cancel a running or pending task (no-op for a finished task) | 204, no body |
+| GET | `/tasks` | List tasks with optional filtering, newest first | 200, `{"tasks": [TaskResponse, ...], "count": n}` |
+| GET | `/types` | Get a list of all registered task types | 200, `{"task_types": [...]}` |
+| GET | `/health` | Check the health of the task worker service | 200, `{"status": "ok" or "stopped", "worker_count": n, "queue_size": n}` |
+
+`GET /tasks` takes the query parameters `task_status` (one of `pending`, `running`, `completed`, `failed`,
+`cancelled`), `limit` (1-100, default 50) and `older_than_minutes` (only tasks created more than that many minutes
+ago).
+
+`POST /tasks` takes a JSON body with `task_type` (required), `params` (keyword arguments for the task function),
+`priority` (default 0), `task_id`, `metadata`, `timeout`, `use_cache` (default `true`) and `cache_ttl`. The task type
+is added to the task's metadata as `task_type`.
+
+`TaskResponse` has the fields `id`, `status`, `progress`, `metadata`, `result`, `error` and `from_cache`.
+
+Errors are returned with a `detail` object (`message`, `error_type`, and when known `category`, `task_id`,
+`is_retryable`): an unknown task type gives 400, an unknown task ID 404.
 
 ### Example: Submitting a Task
 
@@ -1154,75 +1280,75 @@ async def get_cached_result(task_worker, func_name, task_id):
     else:
         print(f"No cached result found for function {func_name}, task {task_id}")
         # Fall back to retrieving via task info
-        return await handle_task_not_in_cache(task_worker, task_id)
+        info = await task_worker.get_task_info(task_id)
+        return info.result if info else None
 ```
 
 ## Event System Integration
 
-The async_task_worker library can be integrated with the `async_events` package to create a reactive system where task state changes publish events that can be consumed by subscribers. This enables building event-driven architectures with real-time notifications and monitoring.
+The async_task_worker library can be integrated with the `async_events` package to build a reactive system where events about tasks are published to subscribers. The worker does not publish events by itself: nothing in `async_task_worker` uses `async_events`. Events exist only when your code calls `event_manager.publish_event(...)`, for example inside a task function or in a monitor that polls the worker, as shown below. This enables building event-driven architectures with real-time notifications and monitoring.
 
 ### Features
 
-- **Event-driven Architecture**: Task state changes generate events that subscribers can react to
-- **Real-time Notifications**: Get immediate updates when tasks change state
-- **Filtered Event Streams**: Subscribe to events for specific task groups
-- **Historical Event Access**: Query recent events even after they occurred
-- **Server-Sent Events Support**: Compatible with SSE for web client integration
+- **Event-driven Architecture**: Publish events from your tasks, or from code that watches the worker, and let subscribers react to them
+- **Real-time Notifications**: Subscribers receive an event as soon as it is published
+- **Filtered Event Streams**: Subscribe to events for one group (`group_id`); an event goes only to the subscribers of its group
+- **Historical Event Access**: Query recent events (kept for `result_ttl` seconds, 300 by default) even after they occurred
+- **Server-Sent Events Support**: Serve events to browsers as SSE, and consume an SSE stream in Python with `SSEClient`
 
 ### Getting Started with Events
 
+`event_manager` is a shared `EventManager` instance. `subscribe(group_id)` returns `(subscriber_id, queue)`: read
+events with `await queue.get()` and call `unsubscribe(subscriber_id)` when done. A subscriber gets only the events
+published after it subscribed (use `get_recent_events` for earlier ones). `publish_event` publishes each `event_id`
+once and skips an ID it has seen before, so give every event a unique ID.
+
 ```python
 import asyncio
-from async_task_worker import AsyncTaskWorker, task
-from async_events import EventManager, GroupFilter, EventSubscription
+import time
 
-# Global event manager instance
-event_manager = EventManager()
+from async_events import event_manager
+from async_task_worker import TaskStatus, task
 
-# Configure task worker to publish events
+
+# The worker publishes no events, so watch it and publish task state changes yourself
+async def monitor_worker(worker):
+    while True:
+        for task_info in await worker.get_all_tasks():
+            # Publish each finished task once
+            if task_info.is_terminal_state() and not event_manager.is_processed(task_info.id):
+                # Build event data based on task state
+                event_data = {
+                    "task_id": task_info.id,
+                    "status": task_info.status.value,
+                    "timestamp": time.time()
+                }
+
+                # Add status-specific data
+                if task_info.status == TaskStatus.COMPLETED:
+                    event_data["result"] = task_info.result
+                elif task_info.status == TaskStatus.FAILED:
+                    event_data["error"] = task_info.error
+
+                # Get group ID from metadata or use task_id as fallback
+                group_id = task_info.metadata.get("group_id", task_info.id)
+
+                # Publish the event
+                await event_manager.publish_event(
+                    event_id=task_info.id,
+                    group_id=group_id,
+                    event_data=event_data
+                )
+
+        # Short sleep to avoid CPU spinning
+        await asyncio.sleep(0.1)
+
+
 async def configure_task_worker_events(worker):
-    # Start the event manager
+    # Start the event manager and the monitoring task
     await event_manager.start()
-    
-    async def monitor_worker():
-        while True:
-            # Get all tasks in terminal states
-            terminal_tasks = await worker.get_all_tasks(
-                status=["completed", "failed", "cancelled"]
-            )
-            
-            for task_info in terminal_tasks:
-                # Check if we've already published an event for this task
-                if not event_manager.is_processed(task_info.id):
-                    # Build event data based on task state
-                    event_data = {
-                        "task_id": task_info.id,
-                        "status": task_info.status,
-                        "timestamp": asyncio.get_event_loop().time()
-                    }
-                    
-                    # Add status-specific data
-                    if task_info.status == "completed":
-                        event_data["result"] = task_info.result
-                    elif task_info.status == "failed":
-                        event_data["error"] = task_info.error
-                    
-                    # Get group ID from metadata or use task_id as fallback
-                    group_id = task_info.metadata.get("group_id", task_info.id)
-                    
-                    # Publish the event
-                    await event_manager.publish_event(
-                        event_id=task_info.id,
-                        group_id=group_id,
-                        event_data=event_data
-                    )
-            
-            # Short sleep to avoid CPU spinning
-            await asyncio.sleep(0.1)
-    
-    # Start the monitoring task
-    monitor_task = asyncio.create_task(monitor_worker())
-    return monitor_task
+    return asyncio.create_task(monitor_worker(worker))
+
 
 # Define a task that reports progress events
 @task("computation_task")
@@ -1230,31 +1356,26 @@ async def computation_task(data, computation_id, delay=0.5):
     """Task that reports progress via events."""
     result = {"status": "processing", "computation_id": computation_id}
     total_steps = 5
-    
+
     for step in range(1, total_steps + 1):
         # Simulate work
         await asyncio.sleep(delay)
-        
-        # Update progress
-        progress = step / total_steps
-        
+
         # Publish step completion event
-        event_data = {
-            "computation_id": computation_id,
-            "step": step,
-            "total_steps": total_steps,
-            "progress": progress
-        }
-        
         await event_manager.publish_event(
             event_id=f"{computation_id}_step_{step}",
             group_id=computation_id,
-            event_data=event_data
+            event_data={
+                "computation_id": computation_id,
+                "step": step,
+                "total_steps": total_steps,
+                "progress": step / total_steps
+            }
         )
-    
+
     # Update final status
     result["status"] = "completed"
-    
+
     # Publish completion event
     await event_manager.publish_event(
         event_id=f"{computation_id}_completed",
@@ -1265,20 +1386,23 @@ async def computation_task(data, computation_id, delay=0.5):
             "result": result
         }
     )
-    
+
     return result
 
-# Example of subscribing to events
-async def subscribe_to_task_events(computation_id):
-    async with EventSubscription(computation_id) as subscription:
-        # Collect events until we see a completion event
-        events = await subscription.collect_events(
-            until_condition=lambda e: e.get("status") == "completed",
-            timeout=30.0
-        )
-        
-        # Process collected events
-        return events
+
+# Example of subscribing to events: collect events until the completion event
+async def subscribe_to_task_events(computation_id, timeout=30.0):
+    subscriber_id, queue = await event_manager.subscribe(computation_id)
+    events = []
+    try:
+        async with asyncio.timeout(timeout):  # raises TimeoutError
+            while True:
+                event = await queue.get()
+                events.append(event)
+                if event.get("status") == "completed":
+                    return events
+    finally:
+        await event_manager.unsubscribe(subscriber_id)
 ```
 
 ### Complete Example with Web Integration
@@ -1288,39 +1412,47 @@ Here's a full example showing how to integrate task events with a web applicatio
 ```python
 import asyncio
 import uuid
-from fastapi import FastAPI, WebSocket
 from contextlib import asynccontextmanager
-from async_task_worker import AsyncTaskWorker, task, create_task_worker_router
-from async_events import event_manager, EventSubscription
+
+from fastapi import FastAPI, WebSocket
+from async_events import GroupFilter, event_manager
+from async_task_worker import AsyncTaskWorker, task
+from async_task_worker.api import create_task_worker_router
 
 # Create worker
 worker = AsyncTaskWorker(max_workers=5)
 
-# Configure the event system integration
-event_monitor_task = None
+
+# A task that publishes its own progress and completion events
+@task("computation_task")
+async def computation_task(data, computation_id, delay=0.5):
+    total_steps = 5
+    for step in range(1, total_steps + 1):
+        await asyncio.sleep(delay)  # Simulate work
+        await event_manager.publish_event(
+            event_id=f"{computation_id}_step_{step}",
+            group_id=computation_id,
+            event_data={"computation_id": computation_id, "progress": step / total_steps}
+        )
+
+    result = {"computation_id": computation_id, "data": data}
+    await event_manager.publish_event(
+        event_id=f"{computation_id}_completed",
+        group_id=computation_id,
+        event_data={"computation_id": computation_id, "status": "completed", "result": result}
+    )
+    return result
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global event_monitor_task
-    # Start worker
+    # Start worker and event manager
     await worker.start()
-    
-    # Start event manager
     await event_manager.start()
-    
-    # Configure event monitoring
-    event_monitor_task = await configure_task_worker_events(worker)
-    
+
     yield
-    
+
     # Cleanup
-    if event_monitor_task:
-        event_monitor_task.cancel()
-        try:
-            await event_monitor_task
-        except asyncio.CancelledError:
-            pass
-    
     await event_manager.stop()
     await worker.stop()
 
@@ -1435,9 +1567,14 @@ async function startComputation(data) {
 #### Reactive Task Monitoring Dashboard
 
 ```python
-async def monitor_all_tasks(worker, dashboard_id):
-    """Create a real-time dashboard of all tasks."""
-    # Subscribe to all task events (using special group)
+import asyncio
+
+from async_events import event_manager
+
+
+async def monitor_all_tasks(worker, update_dashboard):
+    """Create a real-time dashboard of all tasks. update_dashboard(event) is your own async UI update."""
+    # Subscribe to the "all_tasks" group, which the monitor below publishes to
     subscriber_id, queue = await event_manager.subscribe("all_tasks")
     
     # Task to forward all task events to the dashboard
@@ -1445,26 +1582,26 @@ async def monitor_all_tasks(worker, dashboard_id):
         while True:
             event = await queue.get()
             # Update dashboard UI with event data
-            await update_dashboard(dashboard_id, event)
+            await update_dashboard(event)
     
-    # Monitor task events from worker
+    # Poll the worker and publish its task states (the worker publishes no events itself)
     async def process_task_events():
         while True:
             tasks = await worker.get_all_tasks()
             
-            for task in tasks:
+            for task_info in tasks:
                 # Create event data from task info
                 event_data = {
-                    "task_id": task.id,
-                    "status": task.status,
-                    "progress": task.progress,
-                    "created_at": task.created_at.isoformat(),
-                    "type": task.metadata.get("task_type", "unknown")
+                    "task_id": task_info.id,
+                    "status": task_info.status.value,
+                    "progress": task_info.progress,
+                    "created_at": task_info.created_at.isoformat(),
+                    "type": task_info.metadata.get("task_type", "unknown")
                 }
                 
-                # Publish to both specific task group and all_tasks group
+                # Publish to the dashboard group; the event ID makes it one event per task and status
                 await event_manager.publish_event(
-                    event_id=f"{task.id}_{task.status}",
+                    event_id=f"{task_info.id}_{task_info.status.value}",
                     group_id="all_tasks",  # Dashboard group
                     event_data=event_data
                 )
@@ -1475,15 +1612,21 @@ async def monitor_all_tasks(worker, dashboard_id):
     event_task = asyncio.create_task(forward_events())
     monitor_task = asyncio.create_task(process_task_events())
     
-    return event_task, monitor_task
+    return event_task, monitor_task, subscriber_id
 ```
 
 #### Chained Task Processing with Events
 
 ```python
+import asyncio
+
+from async_events import event_manager
+from async_task_worker import task
+
+
 @task("initial_processor")
 async def initial_processor(data):
-    result = process_initial_data(data)
+    result = {"id": data["id"], "value": data["value"] * 2}  # Your initial processing
     
     # Publish completion event
     await event_manager.publish_event(
@@ -1501,7 +1644,7 @@ async def initial_processor(data):
 @task("secondary_processor")
 async def secondary_processor(initial_result):
     # Process the result from the initial task
-    final_result = process_final_data(initial_result)
+    final_result = {"id": initial_result["id"], "value": initial_result["value"] + 1}
     
     # Publish completion event
     await event_manager.publish_event(
@@ -1516,46 +1659,56 @@ async def secondary_processor(initial_result):
     
     return final_result
 
+
+async def wait_for_stage(queue, stage, timeout):
+    """Wait for the event of one stage; raises TimeoutError."""
+    async with asyncio.timeout(timeout):
+        while True:
+            event = await queue.get()
+            if event.get("stage") == stage:
+                return event
+
+
 # Event-driven task chain
-async def process_data_chain(data):
+async def process_data_chain(worker, data):
     data_id = data["id"]
     
-    # Start a subscription for this data chain
-    async with EventSubscription(data_id) as subscription:
+    # Subscribe before starting, so no event is missed
+    subscriber_id, queue = await event_manager.subscribe(data_id)
+    try:
         # Start initial processing
-        initial_task_id = await worker.add_task(
+        await worker.add_task(
             initial_processor,
             data=data,
             metadata={"group_id": data_id}
         )
         
         # Wait for initial processing event
-        initial_event = await subscription.wait_for_completion_event(timeout=30.0)
-        
-        if not initial_event:
-            raise TimeoutError("Initial processing timed out")
+        initial_event = await wait_for_stage(queue, "initial", timeout=30.0)
         
         # Start secondary processing with the result from the initial task
-        secondary_task_id = await worker.add_task(
+        await worker.add_task(
             secondary_processor,
             initial_result=initial_event["result"],
             metadata={"group_id": data_id}
         )
         
         # Wait for secondary processing event
-        secondary_event = await subscription.wait_for_completion_event(timeout=30.0)
-        
-        if not secondary_event:
-            raise TimeoutError("Secondary processing timed out")
+        secondary_event = await wait_for_stage(queue, "secondary", timeout=30.0)
         
         return secondary_event["result"]
+    finally:
+        await event_manager.unsubscribe(subscriber_id)
 ```
 
 ### Server-Sent Events (SSE) Integration
 
-For web applications, you can use the built-in SSE client to stream task events to browsers:
+For web applications, you can stream task events to browsers as Server-Sent Events from a FastAPI endpoint:
 
 ```python
+import asyncio
+import json
+
 from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
 from async_events import event_manager
@@ -1569,7 +1722,7 @@ async def event_stream(request: Request, task_id: str):
         subscriber_id, queue = await event_manager.subscribe(task_id)
         
         try:
-            # Send SSE headers
+            # Send an initial event
             yield "event: connected\ndata: {\"task_id\":\"" + task_id + "\"}\n\n"
             
             # Stream events until client disconnects
@@ -1598,24 +1751,65 @@ async def event_stream(request: Request, task_id: str):
     )
 ```
 
+### Consuming an SSE Stream with SSEClient
+
+`SSEClient` is an httpx-based client that consumes a Server-Sent Events stream, such as the endpoint above, from
+Python (for example in tests or another service). It does not serve events. It needs the `sse` extra:
+
+```bash
+pip install "async-task-worker[sse]"
+```
+
+```python
+from async_events import SSEClient
+
+
+async def follow_task_events(task_id):
+    client = SSEClient(
+        f"http://localhost:8000/events/{task_id}",
+        headers=None,  # Extra request headers
+        event_callback=lambda event_type, data: print(event_type, data),  # Optional, called for each event
+        timeout=60,  # httpx timeout in seconds
+    )
+    await client.start()  # Connects in a background task and reconnects after connection errors
+    try:
+        # Wait for a given event type (returns None on timeout)
+        completed = await client.wait_for_event("completed", timeout=30.0)
+        if completed:
+            print(f"Task completed: {completed['data']}")
+
+        print(f"{len(client.get_events())} events received, running: {client.is_running}")
+    finally:
+        await client.stop()
+```
+
+Each event is a dict `{"event": <event type>, "data": <parsed JSON>, "id": <event id or None>}`; events whose data is
+not JSON are skipped. `await client.get_event(timeout)` returns the next event from the queue (or `None` on timeout),
+`get_events()` returns all events received so far, and `wait_for_event(event_type, timeout=30.0)` returns the first
+event of that type, including one already received.
+
 ### Configuration Options
 
 The event system provides several configuration options:
 
 ```python
-# Create event manager with custom settings
-custom_event_manager = EventManager(
-    result_ttl=1800,  # Keep events in memory for 30 minutes
-)
+from async_events import EventManager
 
-# Start the event manager
-await custom_event_manager.start()
 
-# Clean up when done
-await custom_event_manager.stop()
+async def run_with_own_event_manager():
+    # Create event manager with custom settings (the shared event_manager uses result_ttl=300)
+    custom_event_manager = EventManager(
+        result_ttl=1800,  # Keep events in memory for 30 minutes
+    )
+
+    # Start the event manager
+    await custom_event_manager.start()
+
+    # Clean up when done
+    await custom_event_manager.stop()
 ```
 
-By integrating the async_task_worker with the event system, you can build real-time dashboards, notification systems, and event-driven processing chains that react immediately to task state changes.
+By publishing events from your tasks, or from a monitor that polls the worker, you can build real-time dashboards, notification systems, and event-driven processing chains that react immediately to task state changes.
 
 
 ## License
@@ -1626,13 +1820,23 @@ MIT
 
 Contributions are welcome! Please feel free to submit a Pull Request.
 
-### Build
+### Development
 
 ```bash
 git clone https://github.com/descoped/async-task-worker.git
 cd async-task-worker
-uv venv
-source .venv/bin/activate
-uv sync --all-groups
-code .
+uv sync --all-groups              # creates .venv with all extras, dev and test tools
+
+uv run pytest                     # run the tests
+uv run ruff check .               # lint
+uv run ruff format .              # format
 ```
+
+CI runs ruff and the tests on Python 3.11 and 3.15, the oldest and newest supported versions, for every pull request
+and every push to `master`.
+
+### Releasing
+
+Releases are published to PyPI by the `Release to PyPI` workflow, started by hand with the version to release. It
+tests, builds, publishes to PyPI and then creates the `vX.Y.Z` tag and GitHub release. See
+[.github/RELEASE.md](.github/RELEASE.md).

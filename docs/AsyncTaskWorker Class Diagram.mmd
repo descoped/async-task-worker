@@ -1,33 +1,97 @@
 classDiagram
     class AsyncTaskWorker {
         +Dict[str, TaskInfo] tasks
-        +asyncio.PriorityQueue queue
+        +asyncio.Lock tasks_lock
+        +AsyncCacheAdapter cache
+        +TaskQueue queue
+        +TaskExecutor task_executor
+        +TaskFutureManager future_manager
+        +WorkerPool worker_pool
+        +Optional[float] default_task_timeout
+        +Optional[int] task_retention_days
+        +int cleanup_interval
+        +bool running
+        +Optional[asyncio.Task] cleanup_task
+        +__init__(max_workers, task_timeout, worker_poll_interval, cache_enabled, cache_ttl, cache_max_size, cache_adapter, cache_cleanup_interval, max_queue_size, task_retention_days, cleanup_interval)
+        +__aenter__() async
+        +__aexit__(exc_type, exc_val, exc_tb) async
+        +start() async
+        +stop(timeout) async
+        +add_task(task_func, *args, priority, task_id, metadata, timeout, use_cache, cache_ttl, cache_key_fn, **kwargs) async
+        +get_task_info(task_id) async
+        +get_all_tasks(status, limit, older_than) async
+        +get_cache()
+        +cancel_task(task_id) async
+        +get_task_future(task_id) async
+        +wait_for_tasks(task_ids, timeout) async
+        +wait_for_any_task(task_ids, timeout) async
+        +invalidate_cache(task_func, *args, cache_key_fn, metadata, **kwargs) async
+        +clear_cache() async
+        +cleanup_old_tasks() async
+        -_cleanup_loop() async
+        -_on_task_started(task_id, task_info, _) async
+        -_on_task_completed(task_id, task_info, result, from_cache) async
+        -_on_task_failed(task_id, task_info, error) async
+        -_on_task_cancelled(task_id, task_info, reason) async
+        -_on_task_progress(task_id, progress)
+    }
+
+    class WorkerPool {
+        +TaskQueue task_queue
+        +TaskExecutor task_executor
         +int max_workers
-        +Optional[int] default_task_timeout
         +float worker_poll_interval
         +List[asyncio.Task] workers
         +bool running
-        +Dict[str, asyncio.Task] _running_tasks
-        +Dict[str, ProgressCallback] _progress_callbacks
-        +Dict[str, asyncio.Event] _completion_events
-        +Dict[str, asyncio.Lock] _locks
-        +TaskCache cache
-        +__init__(max_workers, task_timeout, worker_poll_interval, cache_enabled, cache_ttl, cache_max_size, cache_adapter)
+        +bool log_idle_workers
+        +on_task_start
+        +on_task_complete
+        +on_task_failed
+        +on_task_cancelled
+        +on_task_progress
+        -Dict[str, asyncio.Task] _running_tasks
+        +__init__(task_queue, task_executor, max_workers, worker_poll_interval, on_task_start, on_task_complete, on_task_failed, on_task_cancelled, log_idle_workers, on_task_progress)
         +start() async
         +stop(timeout) async
-        +add_task(task_func, *args, priority, task_id, metadata, timeout, use_cache, cache_ttl, **kwargs) async
-        +get_task_info(task_id)
-        +get_all_tasks(status, limit, older_than)
-        +cancel_task(task_id) async
-        +invalidate_cache(task_func, *args, **kwargs) async
-        +clear_cache() async
-        +get_task_future(task_id)
-        +get_task_futures(task_ids)
+        +cancel_running_task(task_id) async
+        +int active_tasks_count
+        +int worker_count
         -_worker_loop(worker_id) async
-        -_execute_task(task_id, task_func, task_args, task_kwargs, timeout) async
-        -_update_progress(task_id, progress) async
-        -_register_completion_event(task_id, event) async
-        -_wait_for_completion(task_id, future, event) async
+        -_process_task(worker_id, task_id, task_func, task_args, task_kwargs, timeout) async
+    }
+
+    class TaskQueue {
+        +asyncio.PriorityQueue queue
+        +QueueStats stats
+        +__init__(max_size)
+        +put(priority, task_id, task_func, args, kwargs, timeout) async
+        +get(timeout) async
+        +task_done()
+        +join() async
+        +is_task_queued(task_id) async
+        +remove_task(task_id) async
+        +clean_cancelled_tasks(task_ids) async
+        +int qsize
+        +bool empty
+        +bool full
+        +clear_tracking()
+    }
+
+    class TaskExecutor {
+        +Optional[CacheManager] cache_manager
+        +__init__(cache_manager)
+        +execute_task(task_id, task_info, task_func, args, kwargs, timeout, on_complete, on_progress) async
+    }
+
+    class TaskFutureManager {
+        +get_future(task_id) async
+        +set_result(task_id, result) async
+        +set_exception(task_id, exception) async
+        +complete_from_result(task_id, result) async
+        +complete_from_task_info(task_id, task_info) async
+        +cancel_future(task_id) async
+        +cancel_all_futures() async
+        +get_pending_count() async
     }
 
     class TaskInfo {
@@ -40,6 +104,15 @@ classDiagram
         +Optional[str] error
         +float progress
         +Dict[str, Any] metadata
+        +bool from_cache
+        +is_terminal_state()
+        +update_progress(progress)
+        +get_current_progress()
+        +mark_started() async
+        +mark_completed(result) async
+        +mark_failed(error) async
+        +mark_cancelled(reason) async
+        +to_dict()
     }
 
     class TaskStatus {
@@ -51,29 +124,64 @@ classDiagram
         CANCELLED
     }
 
-    class TaskCache {
+    class CacheManager {
+        <<protocol>>
+        +bool enabled
+        +get(func_name, args, kwargs, cache_key_fn, task_id, metadata) async
+        +set(func_name, args, kwargs, result, ttl, cache_key_fn, task_id, metadata) async
+    }
+
+    class AsyncCacheAdapter {
+        -CacheAdapter _adapter
+        -AsyncCache _cache
+        +bool enabled
+        +Optional[int] default_ttl
+        +int cleanup_interval
+        +__init__(default_ttl, enabled, max_serialized_size, validate_keys, cleanup_interval, max_size, adapter)
+        +generate_entry_id(func_name, task_id) static
+        +get(func_name, args, kwargs, cache_key_fn, task_id, metadata) async
+        +set(func_name, args, kwargs, result, ttl, cache_key_fn, task_id, metadata) async
+        +invalidate(func_name, args, kwargs, cache_key_fn, task_id, metadata) async
+        +get_by_task_id(task_id) async
+        +invalidate_by_task_id(task_id) async
+        +clear() async
+        +start_cleanup_task() async
+        +stop_cleanup_task() async
+    }
+
+    class AsyncCache {
         +CacheAdapter adapter
         +Optional[int] default_ttl
         +bool enabled
-        +__init__(adapter, default_ttl, enabled)
-        +generate_key(func_name, args, kwargs) static
-        +get(func_name, args, kwargs) async
-        +set(func_name, args, kwargs, result, ttl) async
-        +invalidate(func_name, args, kwargs) async
+        +int max_serialized_size
+        +bool validate_keys
+        +int cleanup_interval
+        +Dict[str, str] entry_key_map
+        +__init__(adapter, default_ttl, enabled, max_serialized_size, validate_keys, cleanup_interval)
+        +default_key_fn(context) static
+        +get(fn_name, args, kwargs, cache_key_fn, entry_id, metadata) async
+        +set(fn_name, args, kwargs, result, ttl, cache_key_fn, entry_id, metadata) async
+        +invalidate(fn_name, args, kwargs, cache_key_fn, entry_id, metadata) async
+        +invalidate_by_id(entry_id) async
+        +get_cache_key_for_id(entry_id) async
+        +get_id_key_mapping() async
         +clear() async
+        +temporarily_disabled()
+        +start_cleanup_task() async
+        +stop_cleanup_task() async
     }
 
     class CacheAdapter {
         <<abstract>>
-        +get(key) async abstract
-        +set(key, value, ttl) async abstract
-        +delete(key) async abstract
-        +clear() async abstract
+        +get(key) async
+        +set(key, value, ttl) async
+        +delete(key) async
+        +clear() async
     }
 
     class MemoryCacheAdapter {
-        +Dict[str, Tuple] _cache
-        +Dict[str, float] _access_times
+        -Dict[str, Tuple] _cache
+        -Dict[str, float] _access_times
         +Optional[int] max_size
         +__init__(max_size)
         +get(key) async
@@ -83,8 +191,29 @@ classDiagram
         -_evict_one()
     }
 
-    AsyncTaskWorker "1" *-- "many" TaskInfo : contains
-    AsyncTaskWorker "1" *-- "1" TaskCache : uses
-    TaskCache "1" *-- "1" CacheAdapter : uses
+    class RedisCacheAdapter {
+        +str key_prefix
+        +redis
+        +__init__(host, port, db, password, key_prefix, connection_pool, client, **redis_kwargs)
+        +get(key) async
+        +set(key, value, ttl) async
+        +delete(key) async
+        +clear() async
+        +close() async
+    }
+
+    AsyncTaskWorker "1" *-- "many" TaskInfo : tasks
+    AsyncTaskWorker "1" *-- "1" WorkerPool : worker_pool
+    AsyncTaskWorker "1" *-- "1" TaskQueue : queue
+    AsyncTaskWorker "1" *-- "1" TaskExecutor : task_executor
+    AsyncTaskWorker "1" *-- "1" TaskFutureManager : future_manager
+    AsyncTaskWorker "1" o-- "1" AsyncCacheAdapter : cache
+    WorkerPool --> TaskQueue : gets tasks from
+    WorkerPool --> TaskExecutor : runs tasks with
+    TaskExecutor --> CacheManager : cache_manager
+    AsyncCacheAdapter ..|> CacheManager : implements
+    AsyncCacheAdapter "1" *-- "1" AsyncCache : wraps
+    AsyncCache "1" o-- "1" CacheAdapter : backend
     MemoryCacheAdapter --|> CacheAdapter : implements
+    RedisCacheAdapter --|> CacheAdapter : implements
     TaskInfo "1" *-- "1" TaskStatus : has
