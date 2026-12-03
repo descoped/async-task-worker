@@ -1,162 +1,62 @@
 # Release Process
 
-Automated PyPI releases via GitHub Actions.
+A release is one run of `.github/workflows/release-pypi.yml`, started by hand. It validates, tests, builds and
+publishes to PyPI, then creates the tag and the GitHub release. Do not create the GitHub release yourself: a release
+made on the Releases page publishes nothing.
 
-## Pre-Release Preparation
+## 1. Set the version
 
-Before creating a release, ensure:
+`pyproject.toml` on `master` must hold the version being released. If it does not, bump it through a pull request:
 
-- [ ] All intended changes are merged into the `master` branch
-- [ ] Tests are passing on the latest commit
-- [ ] Version in `pyproject.toml` matches the intended release version
-- [ ] Documentation is up to date
-
-## Version Management
-
-#### Semantic Versioning
-Follow [SemVer](https://semver.org/) guidelines:
-- **MAJOR** (`v1.0.0 → v2.0.0`): Breaking changes
-- **MINOR** (`v1.0.0 → v1.1.0`): New features, backward compatible
-- **PATCH** (`v1.0.0 → v1.0.1`): Bug fixes, backward compatible
-
-#### Update Version
-Update the version in `pyproject.toml`:
-```toml
-[project]
-version = "0.5.0"  # New version without 'v' prefix
-```
-
-Commit this change:
 ```bash
-git add pyproject.toml
-git commit -m "Bump version to 0.5.0"
-git push origin master
+uv version 0.6.0          # updates pyproject.toml and uv.lock
+git commit -am "chore: release 0.6.0"
 ```
 
-## Creating a Release
+Follow [SemVer](https://semver.org/): MAJOR for breaking changes, MINOR for new features, PATCH for fixes.
 
-1. **Navigate to Releases**
-   - Go to the repository on GitHub
-   - Click on "Releases" in the right sidebar
-   - Click "Create a new release"
+## 2. Start the release
 
-2. **Configure the Release**
-   - **Tag**: Enter the new tag (e.g., `v0.5.0`)
-     - ⚠️ **Must follow pattern**: `v[0-9]+.[0-9]+.[0-9]+`
-     - ✅ Valid: `v0.5.0`, `v1.0.0`, `v10.5.0`
-     - ❌ Invalid: `0.5.0`, `v0.5`, `v0.5.0-beta`
-   - **Target**: Select `master` branch
-   - **Title**: `v0.5.0` (same as tag)
-   - **Description**: Add release notes (see template below)
+```bash
+gh workflow run release-pypi.yml --ref master -f version=0.6.0 -f notes="$(cat notes.md)"
+```
 
-3. **Publish the Release**
-   - Click "Publish release"
-   - This triggers the automated workflow
+Or from the Actions tab: **Release to PyPI** → **Run workflow**, on `master`.
 
-## Automated Workflow
+| Input     | Meaning                                                                    |
+|-----------|----------------------------------------------------------------------------|
+| `version` | The version to release, `X.Y.Z`. Must equal `pyproject.toml` on `master`.  |
+| `notes`   | Release notes in Markdown. Empty: generated from the merged pull requests. |
+| `dry_run` | Validate, test and build only. Publishes nothing.                          |
 
-The GitHub Action workflow (`.github/workflows/release-pypi.yml`) automatically:
+## What the workflow does
 
-1. **Validates** the release:
-   - Checks tag format matches regex `^v[0-9]+\.[0-9]+\.[0-9]+$`
-   - Extracts version number (removes `v` prefix)
-   - Verifies `pyproject.toml` version matches tag version
+1. **Validate**: the version is `X.Y.Z`, the run is on `master`, `pyproject.toml` matches, the tag `vX.Y.Z` does not
+   exist and the version is not on PyPI.
+2. **Test**: ruff and the test suite on Python 3.11, 3.12, 3.13, 3.14 and 3.15.
+3. **Build**: `uv build`, then `twine check --strict` on the wheel and the sdist.
+4. **Publish**: attests the build and uploads it to PyPI with the `PYPI_API_TOKEN` organization secret.
+5. **GitHub release**: creates the tag `vX.Y.Z` at the tested commit and the release, with the wheel and sdist
+   attached.
 
-2. **Runs quality checks**:
-   - Linting with `ruff check` and `ruff format --check`
-   - Full test suite with coverage
-   - Uploads coverage reports to Codecov
+The tag is created last, so a run that fails before publishing leaves nothing behind: fix the cause and start it
+again. If it fails after publishing, re-run the failed jobs: the upload skips files already on PyPI.
 
-3. **Builds and publishes**:
-   - Builds the package with `uv build`
-   - Generates artifact attestation for supply chain security
-   - Publishes to PyPI with `uv publish`
-   - Uploads wheel as GitHub artifact
-
-## Post-Release Verification
-
-After the workflow completes:
-
-- [ ] Check the [PyPI page](https://pypi.org/project/async-task-worker/) for the new version
-- [ ] Test PyPI installation: `uv add async-task-worker==0.5.0`
-- [ ] Verify the GitHub Action workflow succeeded
-- [ ] Monitor for any issues or bug reports
-
-## Release Notes Template
-
-Use this template for release descriptions:
+## Release notes
 
 ```markdown
-## What's Changed
+## What's changed
 
-### 🚀 New Features
-- Feature description
+### New features
+### Fixes
+### Dependencies
 
-### 🐛 Bug Fixes  
-- Bug fix description
-
-### 📚 Documentation
-- Documentation updates
-
-### 🔧 Internal Changes
-- Internal improvements
-
-### 📦 Dependencies
-- Dependency updates
-
-**Full Changelog**: https://github.com/descoped/async-task-worker/compare/v0.5.0...v0.5.1
+**Full changelog**: https://github.com/descoped/async-task-worker/compare/v0.5.0...v0.6.0
 ```
 
-## Installation Verification
+## After the release
 
-```bash
-# PyPI
-uv add async-task-worker==0.5.0
-```
-
-## Troubleshooting
-
-### Common Issues
-
-#### Version Mismatch Error
-```
-❌ Version mismatch!
-   pyproject.toml version: 0.5.1
-   Git tag version: 0.5.0
-```
-
-**Solution**: Update `pyproject.toml` version to match the git tag, then create a new release.
-
-#### Invalid Tag Format
-```
-❌ Invalid tag format: 0.5.0
-Expected format: v[0-9]+.[0-9]+.[0-9]+ (e.g., v0.5.0)
-```
-
-**Solution**: Ensure the tag starts with `v` and follows semantic versioning.
-
-#### PyPI Token Issues
-```
-❌ Authentication failed
-```
-
-**Solution**: Verify the `PYPI_API_TOKEN` secret is correctly configured in the repository settings.
-
-### Manual Release Recovery
-
-If the automated workflow fails after creating the GitHub release:
-
-1. **Check the workflow logs** for specific error details
-2. **Fix the issue** (version mismatch, test failures, etc.)
-3. **Delete the failed release** and tag from GitHub
-4. **Create a new release** with the corrected information
-
-### Emergency Hotfix Process
-
-
-For critical bug fixes:
-
-1. Create a hotfix branch from the latest release tag
-2. Apply the fix and update the patch version
-3. Follow the standard release process
-4. Consider backporting to maintenance branches if needed
+- The version is on [PyPI](https://pypi.org/project/async-task-worker/). The index can lag the upload by a minute
+  or two; install with `--refresh` if it does not resolve.
+- `pip install async-task-worker==0.6.0` imports, and `pip install "async-task-worker[all]==0.6.0"` provides the
+  extras.
