@@ -28,7 +28,7 @@ Optional features are installed as extras:
 pip install "async-task-worker[all]"
 ```
 
-Requires Python 3.11 or newer (tested on 3.11 to 3.15).
+Requires Python 3.11 or newer (supports 3.11 to 3.15).
 
 ## Features
 
