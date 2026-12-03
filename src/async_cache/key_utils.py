@@ -40,12 +40,12 @@ def compose_key_functions(*funcs: CacheKeyFn) -> CacheKeyFn:
     ```python
     # Create a composite key function from two lambdas
     key_fn = compose_key_functions(
-        lambda ctx: ctx["func_name"],
+        lambda ctx: ctx["fn_name"],
         lambda ctx: str(ctx["kwargs"].get("user_id", "anonymous"))
     )
 
     # Use it to generate a key
-    key = key_fn({"func_name": "get_data", "kwargs": {"user_id": 123}})
+    key = key_fn({"fn_name": "get_data", "kwargs": {"user_id": 123}})
     # key will be 'get_data:123'
     ```
     """
